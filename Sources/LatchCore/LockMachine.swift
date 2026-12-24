@@ -28,8 +28,8 @@ public enum UnlockReason: Equatable, Sendable {
     case quitting
     /// Debug builds only: the `--lock-for` time ran out.
     case debugDeadline
-    /// When locking, the tap didn't report listening for keys and the mouse. Nothing was ever said to
-    /// be locked.
+    /// When locking, the tap couldn't be started, or didn't report listening for keys and the mouse.
+    /// Nothing was ever said to be locked.
     case notCovered
 }
 

@@ -13,7 +13,8 @@ permissions:
 jobs:
   release:
     name: Build, notarize and publish
-    runs-on: macos-15
+    # As Curtain's v0.4.0: Apple Silicon; the build is universal (arm64 and x86_64) for macOS 14 and later.
+    runs-on: macos-26
     steps:
       - uses: actions/checkout@v7
 

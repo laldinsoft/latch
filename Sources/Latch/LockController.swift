@@ -533,8 +533,9 @@ final class LockController {
 
     private func engage() {
         guard input.start() else {
-            // No tap, so nothing was ever blocked.
-            perform(machine.handle(.mustRelease(.tapLost)))
+            // No tap, so nothing was ever blocked: "Latch didn't lock", not "stopped locking".
+            lastCoverage = Coverage(keyboard: false, mouse: false)
+            perform(machine.handle(.mustRelease(.notCovered)))
             return
         }
         generation += 1

@@ -1,6 +1,6 @@
 import Foundation
 
-/// Every string a person can see, in one place for the writer. Placeholder words.
+/// Every string a person can see, in one place.
 public enum Strings {
     public static let appName = "Latch"
 
@@ -9,8 +9,9 @@ public enum Strings {
     public static let lockItemNoShortcut = "Lock Keyboard and Trackpad"
     /// The ways macOS may offer, in the order it tries them; Latch doesn't choose.
     public static let authMethods = "Touch ID, Apple Watch or your password"
-    public static let unlockHint = "Press Esc, then use \(authMethods), to unlock"
-    public static func shortcutTaken(_ shortcut: Shortcut) -> String { "\(shortcut.spoken) is taken by another app" }
+    public static let unlockHint = "To unlock: Esc, then \(authMethods)"
+    /// Shown whenever installing or registering the shortcut fails, which isn't always another app's doing.
+    public static func shortcutTaken(_ shortcut: Shortcut) -> String { "\(shortcut.spoken) isn't available · lock from this menu" }
     public static let accessItem = "Allow Accessibility Access…"
     public static let accessNeeded = "Latch needs Accessibility access to lock"
     public static let launchAtLogin = "Launch at Login"
@@ -23,22 +24,23 @@ public enum Strings {
     public static let about = "About Latch"
     public static let quit = "Quit Latch"
     public static let debugSuffix = " (debug build)"
-    /// The menu bar glyph's accessibility words (the designer's placeholders).
-    public static let glyphOpen = "Latch: open"
-    public static let glyphLocked = "Latch: locked"
+    /// The menu bar glyph, for VoiceOver. The locked glyph shows only while blocking is confirmed.
+    public static let glyphOpen = "Latch, unlocked"
+    public static let glyphLocked = "Latch, locked"
     public static func tooltip(_ shortcut: Shortcut) -> String { "Latch · \(shortcut.spoken) to lock, Esc to unlock" }
     /// When the shortcut couldn't be registered (QA S1): point at the menu instead.
-    public static let tooltipNoShortcut = "Latch · Lock Keyboard and Trackpad from this menu, Esc to unlock"
+    public static let tooltipNoShortcut = "Latch · lock from this menu, Esc to unlock"
 
-    // MARK: Menu, locked (only software can open it while locked)
-    public static let lockedLine = "Locked · press Esc to unlock"
-    /// For the moment while the block is being switched on and read back.
-    public static let verifyingLine = "Checking that the block is on…"
-    public static let pausedLockScreenLine = "Not blocking while the Mac's lock screen is up"
+    // MARK: Menu, locked (only software can open it while locked, for example over Screen Sharing)
+    /// A remote Esc is software input and passes, so the menu points at Unlock… too.
+    public static let lockedLine = "Locked · Esc on this Mac, or Unlock… below"
+    /// While the block is being switched on and read back, and whenever it isn't confirmed.
+    public static let verifyingLine = "Checking that keys and clicks are blocked…"
+    public static let pausedLockScreenLine = "Not blocking while the macOS lock screen is up"
     public static let pausedAwayLine = "Not blocking while another user has the screen"
-    public static let pausedUnknownLine = "Not blocking: Latch can't tell whether your desktop is back"
+    public static let pausedUnknownLine = "Not blocking: Latch can't tell whether your desktop is back · choose Block Again"
     public static func typingLeaksLine(_ owner: String?) -> String {
-        "Typing reaches \(owner ?? "another app") (secure typing is on) · click to unlock"
+        "Typing isn't blocked: \(owner ?? "another app") has secure input on"
     }
     public static let unlockItem = "Unlock…"
     /// Shown while Latch can't tell whether the desktop is back: choosing it says it is.
@@ -47,34 +49,38 @@ public enum Strings {
     // MARK: On screen while locked
     public static let lockedNotice = "Locked · press Esc"
     public static let stillLockedNotice = "Still locked · press Esc to try again"
-    public static let promptUnavailableNotice = "Couldn't show the unlock prompt · still locked · press Esc to try again"
+    /// The prompt couldn't be shown, or ended with an error.
+    public static let promptUnavailableNotice = "The unlock prompt failed · still locked · press Esc to try again"
     /// Shown for as long as another app's secure input hides typing from Latch.
     public static func typingLeaksNotice(_ owner: String?) -> String {
-        "Typing isn't blocked: \(owner ?? "another app") turned on secure typing · click to unlock"
+        "Typing isn't blocked: \(owner ?? "another app") has secure input on · click to unlock"
     }
     /// Shown for as long as Latch can't tell whether the desktop is back (QA L1, round 2).
     public static let pausedUnknownNotice = "Latch isn't blocking: it can't tell whether your desktop is back · choose Block Again from its menu"
     /// Latch's main thread didn't answer for a while, and the tap let input through for part of it.
     public static func stalledNotice(seconds: Int) -> String {
-        "Latch didn't respond for about \(seconds) s, and input may have got through meanwhile"
+        "Latch stopped responding for about \(seconds) s · keys and clicks may have got through"
     }
 
     // MARK: The system prompt ("“Latch” is trying to …")
     public static let promptReason = "unlock the keyboard and trackpad"
 
     // MARK: Refusals
-    public static let refusedTitle = "Latch can't lock right now"
+    public static let refusedTitle = "Latch didn't lock"
     public static let refusedNoAccess =
-        "Latch needs Accessibility access to block the keyboard and trackpad. Allow Latch in System Settings ▸ Privacy & Security ▸ Accessibility, then lock again."
+        "Latch needs Accessibility access to block the keyboard and trackpad. Turn Latch on in System Settings ▸ Privacy & Security ▸ Accessibility, then lock again."
+    /// `why` is LocalAuthentication's own sentence; it ends the message, with a full stop.
     public static func refusedNoAuth(_ why: String) -> String {
-        "macOS can't ask for \(authMethods) here (\(why)), so there would be no way to unlock. Latch didn't lock."
+        let said = why.trimmingCharacters(in: .whitespacesAndNewlines)
+        let ended = said.hasSuffix(".") || said.hasSuffix("!") || said.hasSuffix("?") ? said : said + "."
+        return "macOS can't ask for \(authMethods) on this Mac, so there would be no way to unlock. macOS says: \(ended)"
     }
     public static func refusedDesktop(_ why: String) -> String {
-        "Latch can't confirm that your desktop is the one on screen (\(why)), so it didn't lock. Try again in a moment."
+        "Latch locks only your own desktop, and it can't confirm that yours is the one on screen: \(why). Try again in a moment."
     }
     public static func refusedSecureInput(_ owner: String?) -> String {
         let who = owner.map { "\($0) has" } ?? "Another app has"
-        return "\(who) secure typing on (a password field, or Secure Keyboard Entry), and macOS hides those keystrokes from Latch, so they would get through. Close the password field or turn Secure Keyboard Entry off, then lock again."
+        return "\(who) secure input on (a focused password field, or a setting such as Terminal's Secure Keyboard Entry). macOS hides those keystrokes from Latch, so they would get through. Click out of the password field or turn the setting off, then lock again."
     }
     public static let openAccessibility = "Open Accessibility Settings"
     public static let ok = "OK"
@@ -82,19 +88,19 @@ public enum Strings {
     // MARK: When a lock ends without an unlock
     public static let accessLostTitle = "Latch stopped locking"
     public static let accessLost =
-        "Latch's Accessibility access was turned off while the Mac was locked, so Latch let go of the keyboard and trackpad and quit. Allow it again in System Settings ▸ Privacy & Security ▸ Accessibility."
+        "Latch's Accessibility access was turned off while Latch was locked, so it let go of the keyboard and trackpad and quit. To use Latch again, turn it on in System Settings ▸ Privacy & Security ▸ Accessibility."
     public static let tapLostTitle = "Latch stopped locking"
-    public static let tapLost = "macOS stopped Latch's keyboard and trackpad block and it couldn't be restarted, so the Mac is unlocked."
+    public static let tapLost = "Latch couldn't keep the keyboard and trackpad blocked, so it let go of them. They work as usual now."
     public static let notCoveredTitle = "Latch didn't lock"
     public static func notCovered(_ coverage: Coverage) -> String {
         let what = !coverage.keyboard && !coverage.mouse ? "the keyboard or the trackpad" : (!coverage.keyboard ? "the keyboard" : "the trackpad and mouse")
-        return "macOS didn't report Latch's block as covering \(what), so Latch let go at once."
+        return "macOS didn't confirm that Latch's block covers \(what), so Latch let go at once."
     }
 
     // MARK: About
     public static func aboutCredits(_ shortcut: Shortcut?) -> String {
-        let lock = shortcut.map { "Press \($0.spoken)" } ?? "Choose Lock Keyboard and Trackpad from the menu"
-        return "\(lock) to lock the keyboard and trackpad. Press Esc, then use \(authMethods), to unlock.\nhttps://github.com/laldinsoft/latch"
+        let lock = shortcut.map { "\($0.spoken) locks" } ?? "Lock Keyboard and Trackpad, in the menu bar menu, locks"
+        return "\(lock) the keyboard and trackpad. Esc, then \(authMethods), unlocks. It doesn't replace the macOS lock screen.\nhttps://github.com/laldinsoft/latch"
     }
 
     // MARK: Updates
@@ -124,7 +130,7 @@ public enum Strings {
     public static func checkedSuffix(_ date: String) -> String { " · checked \(date)" }
     public static func statusDownloading(_ version: String) -> String { "Downloading \(version)…" }
     public static func statusReady(_ version: String, auto: Bool) -> String {
-        auto ? "Version \(version) is ready and installs once Latch has been unlocked a minute" : "Version \(version) is ready to install"
+        auto ? "Version \(version) is ready and installs once Latch has been unlocked for a minute" : "Version \(version) is ready to install"
     }
     /// After a failed check: a waiting copy goes in only on a click until a check succeeds.
     public static func statusReadyUnconfirmed(_ version: String) -> String {
