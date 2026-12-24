@@ -94,10 +94,12 @@ final class FakeNotice: LockNoticing {
     private(set) var shown: [String] = []
     private(set) var warning: String?
     private(set) var hides = 0
+    /// As `LockedNotice`: `hide()` takes the panel down, a warning included, without clearing it.
+    private(set) var warningOnScreen = false
     func show(_ text: String) { shown.append(text) }
-    func showWarning(_ text: String) { warning = text }
-    func clearWarning() { warning = nil }
-    func hide() { hides += 1 }
+    func showWarning(_ text: String) { warning = text; warningOnScreen = true }
+    func clearWarning() { warning = nil; warningOnScreen = false }
+    func hide() { hides += 1; warningOnScreen = false }
 }
 
 @MainActor

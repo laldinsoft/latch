@@ -218,6 +218,15 @@ final class LockController {
             }
             return
         }
+        // Asked for from the menu or the shortcut, so the person is at this desktop: a lock-screen spell
+        // that only lingers because the "unlocked" notice was missed ends here, as Block Again ends it
+        // while locked (QA round 5). The live readings still decide: the key, `loginwindow` in front or
+        // another session seen now keep the refusal.
+        refreshDesktop()
+        if case .unknown = desktop, tracker.inSpell {
+            tracker.confirmDesktop()
+            refreshDesktop()
+        }
         if env.isBusy() {
             guard pendingLock == nil else { return }
             NSLog("Latch: lock requested inside an alert or menu; waiting until it closes")
@@ -431,13 +440,18 @@ final class LockController {
         if machine.isPrompting {
             if !leaking {
                 unmatchedLookups = 0
-            } else if protection == .on {
+            } else {
                 if atLookup { unmatchedLookups += 1 }
                 guard unmatchedLookups >= 2 else { return }
             }
         }
         if leaking {
-            guard protection != .typingLeaks(owner: owner) else { return }
+            guard protection != .typingLeaks(owner: owner) else {
+                // The same holder as before the prompt, whose warning the prompt hid: it comes back at
+                // the second unmatched lookup (QA round 5), once.
+                if machine.isPrompting, atLookup, unmatchedLookups == 2 { notice.showWarning(Strings.typingLeaksNotice(owner)) }
+                return
+            }
             NSLog("Latch: secure input is on while locked (%@): its keystrokes bypass the lock", owner ?? "unknown app")
             setProtection(.typingLeaks(owner: owner))
             notice.showWarning(Strings.typingLeaksNotice(owner))
