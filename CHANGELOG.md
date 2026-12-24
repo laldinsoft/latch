@@ -24,5 +24,8 @@ First version, for trying out. Placeholder words.
   typing on, or while it can't confirm your desktop is on screen. A lock asked for inside an alert or an
   open menu happens only if that closes within two seconds.
 - One copy at a time.
-- Updates itself from GitHub Releases; never installs or relaunches while locked.
+- Updates itself from GitHub Releases. Nothing installs, reopens Latch or
+  shows a window while locked, while the prompt is up or just after a lock is asked for; an automatic
+  install waits until Latch has been unlocked for a minute. The old copy goes to the Trash. Not Now
+  holds a version back for a day, also over a restart.
 - The icon and the menu bar glyphs: a brass barrel bolt, drawn back while unlocked and shot while locked.

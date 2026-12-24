@@ -109,14 +109,29 @@ public enum Strings {
     public static let installAndRelaunchButton = "Install and Relaunch"
     public static let notNow = "Not Now"
     public static let releaseNotes = "Release Notes"
-    public static let unlockFirst = "Unlock first: Latch never updates while the Mac is locked."
-    public static func statusIdle(_ version: String, auto: Bool) -> String { auto ? "Version \(version)" : "Automatic checks are off" }
+    public static func installedTitle(_ version: String) -> String { "Latch \(version) is installed." }
+    public static let installedReopen =
+        "It couldn't reopen by itself. Choose Quit Latch from its menu, then open Latch again to use the new version."
+    /// `checked` is " · checked <date>", or empty before the first check.
+    public static func statusIdle(_ version: String, auto: Bool, checked: String) -> String {
+        (auto ? "Version \(version)" : "Automatic checks are off") + checked
+    }
     public static let statusChecking = "Checking…"
-    public static func statusUpToDate(_ version: String) -> String { "Up to date (\(version))" }
-    public static func statusAvailable(_ version: String) -> String { "Version \(version) is available" }
+    public static func statusUpToDate(_ version: String, checked: String) -> String { "Up to date (\(version))\(checked)" }
+    public static func statusAvailable(_ version: String, checked: String) -> String { "Version \(version) is available\(checked)" }
+    public static func checkedSuffix(_ date: String) -> String { " · checked \(date)" }
     public static func statusDownloading(_ version: String) -> String { "Downloading \(version)…" }
     public static func statusReady(_ version: String, auto: Bool) -> String {
-        auto ? "Version \(version) is ready and installs while Latch is unlocked" : "Version \(version) is ready to install"
+        auto ? "Version \(version) is ready and installs once Latch has been unlocked a minute" : "Version \(version) is ready to install"
+    }
+    /// After a failed check: a waiting copy goes in only on a click until a check succeeds.
+    public static func statusReadyUnconfirmed(_ version: String) -> String {
+        "Version \(version) is ready · waits for the next successful check, or install it now"
+    }
+    public static func statusInstalled(_ version: String) -> String { "Version \(version) is installed · quit and reopen Latch to use it" }
+    /// The copy an update replaced, when the Trash refused it.
+    public static func statusWithLeftover(_ status: String, _ path: String) -> String {
+        "\(status) · the previous version didn't go to the Trash and may still be at \(path)"
     }
     public static func statusFailed(_ why: String) -> String { "Failed: \(why)" }
 }

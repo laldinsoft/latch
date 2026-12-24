@@ -493,13 +493,4 @@ final class LockControllerTests: XCTestCase {
         XCTAssertTrue(r.released.isEmpty)
         XCTAssertEqual(r.input.starts, 0)
     }
-
-    func testUpdateAlertsAreNeverShownWhileLocked() {
-        var phase = LockPhase.locked
-        let prompts = AlertPrompts(suppressed: { phase != .unlocked })
-        XCTAssertFalse(prompts.offer(FakeBackend().release, current: AppVersion("0.1.0")), "an offer while locked is Not Now")
-        prompts.inform("title", "text")  // would hang the test in runModal if it were shown
-        phase = .authenticating(attempt: 1)
-        XCTAssertFalse(prompts.offer(FakeBackend().release, current: AppVersion("0.1.0")))
-    }
 }

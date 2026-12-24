@@ -46,8 +46,9 @@ Every release must therefore:
 
 A release that misses any of these is refused by every installed copy, so it is
 never half-installed. Publishing a release starts automatic installs on users'
-Macs within a day, **only while Latch is unlocked**: an installed copy never
-swaps itself or relaunches while locked or while the unlock prompt is up.
+Macs within a day, **only once Latch has been unlocked for a minute**: an
+installed copy never swaps itself or relaunches while locked, while the unlock
+prompt is up, or just after a lock is asked for. The replaced copy goes to the Trash.
 
 ## Releasing from a Mac instead
 

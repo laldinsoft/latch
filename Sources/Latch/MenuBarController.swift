@@ -35,7 +35,8 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     var onCheckForUpdates: (() -> Void)?
     var onToggleAutoCheck: (() -> Void)?
     var onToggleAutoInstall: (() -> Void)?
-    var onInstallUpdate: (() -> Void)?
+    /// Passes the version the item showed, so a click never installs a version the user didn't see.
+    var onInstallUpdate: ((AppVersion?) -> Void)?
     var onAbout: (() -> Void)?
     var onQuit: (() -> Void)?
     var onOpenMenu: (() -> Void)?
@@ -82,7 +83,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
 
     /// The whole menu for the current phase.
     func update(phase: LockPhase, protection: Protection, hasAccess: Bool, loginEnabled: Bool, loginNeedsApproval: Bool,
-                updateStatus status: String, autoCheck check: Bool, autoInstall install: Bool, installable: String?,
+                updateStatus status: String, autoCheck check: Bool, autoInstall install: Bool, installable: AppVersion?,
                 updaterBusy: Bool) {
         let locked = phase != .unlocked
         show(locked: locked, protection: protection)
@@ -98,10 +99,12 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         autoInstall.state = install ? .on : .off
         autoInstall.isEnabled = check
         if let installable {
-            installUpdate.title = Strings.installAndRelaunch(installable)
+            installUpdate.title = Strings.installAndRelaunch(installable.description)
+            installUpdate.representedObject = installable.description
             installUpdate.isHidden = false
             installUpdate.isEnabled = !updaterBusy
         } else {
+            installUpdate.representedObject = nil
             installUpdate.isHidden = true
         }
     }
@@ -145,7 +148,9 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     @objc private func checkChosen() { onCheckForUpdates?() }
     @objc private func autoCheckChosen() { onToggleAutoCheck?() }
     @objc private func autoInstallChosen() { onToggleAutoInstall?() }
-    @objc private func installChosen() { onInstallUpdate?() }
+    @objc private func installChosen(_ sender: NSMenuItem) {
+        onInstallUpdate?((sender.representedObject as? String).flatMap(AppVersion.init))
+    }
     @objc private func aboutChosen() { onAbout?() }
     @objc private func quitChosen() { onQuit?() }
 }

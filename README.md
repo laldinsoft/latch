@@ -93,7 +93,31 @@ the way out is the power button (below).
 | Unlock | **Esc**, then Touch ID, Apple Watch or your password |
 | Accessibility access | the menu offers **Allow Accessibility Access…** until it's granted |
 | Launch at Login | from the menu |
-| Updates | Updates ▸ Check for Updates…; checks and installs automatically by default. A check or download can happen while locked; installing and relaunching never do |
+| Updates | Updates ▸ Check for Updates…; checks and installs automatically by default (see [Updates](#updates)) |
+
+## Updates
+
+Latch updates itself from this repository's latest release. It checks about 30 seconds after it
+starts and then about once a day while it runs; **Updates ▸ Check Automatically** turns that off. A
+new version goes in only if its checksum matches, it is signed by Laldinsoft and notarized by Apple,
+and it is newer than the copy that is running. It takes that copy's place in one step, the old copy
+goes to the Trash (never deleted), and Latch reopens. If the Trash refuses it, the menu's update line
+says where it was left. If the copy can't be replaced (it was moved, its folder can't be changed, or
+its disk can't swap two folders in one step), nothing is replaced, and Latch says why.
+
+**Nothing happens while locked.** Reopening Latch would let go of the keyboard and trackpad, so an
+update never installs, reopens Latch or shows a window while Latch is locked, while the unlock prompt
+is up, or just after you asked for a lock. Checking, downloading and verifying can still happen.
+Asking for a lock closes any update window.
+- An automatic install waits until Latch has been unlocked for a minute, with no lock asked for in
+  that minute, and until the latest check has succeeded and still offers that version.
+- An install you click goes in as soon as it is downloaded and verified. If a lock is asked for
+  before then, it waits for that unlocked minute instead.
+- **Not Now** cancels an install you clicked earlier, and holds back automatic installs of that
+  version for a day, also after Latch restarts. Choosing Install for that version ends it.
+
+**Install Automatically** turns off only the downloading and installing: a new version that a check
+finds is offered when you check, and waits in the menu as **Install X.Y.Z and Relaunch**.
 
 ## Build from source
 

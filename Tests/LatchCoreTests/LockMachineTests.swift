@@ -176,12 +176,6 @@ final class LockMachineTests: XCTestCase {
             XCTAssertEqual(m.phase, .locked)
         }
     }
-
-    func testUpdatesRelaunchOnlyWhileUnlocked() {
-        XCTAssertTrue(UpdateTiming.mayRelaunch(.unlocked))
-        XCTAssertFalse(UpdateTiming.mayRelaunch(.locked))
-        XCTAssertFalse(UpdateTiming.mayRelaunch(.authenticating(attempt: 3)))
-    }
 }
 
 private extension LockAction {

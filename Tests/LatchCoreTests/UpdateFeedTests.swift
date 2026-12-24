@@ -2,8 +2,6 @@ import Foundation
 import XCTest
 @testable import LatchCore
 
-/// Ported from Trading Clock's UpdateFeedTests with Latch's names; the market-hours timing tests
-/// are gone with the market hours.
 final class UpdateFeedTests: XCTestCase {
     private func v(_ s: String) -> AppVersion { AppVersion(s)! }
 
@@ -35,7 +33,7 @@ final class UpdateFeedTests: XCTestCase {
 
     // MARK: Feed
 
-    private func feed(tag: String = "v0.2.0", draft: Bool = false, prerelease: Bool = false,
+    private func feed(tag: String = "v0.4.0", draft: Bool = false, prerelease: Bool = false,
                       assets: [String] = ["Latch.dmg", "Latch.dmg.sha256"], scheme: String = "https",
                       htmlURL: String? = nil, size: Int = 1) -> Data {
         let list = assets.map {
@@ -43,27 +41,28 @@ final class UpdateFeedTests: XCTestCase {
         }.joined(separator: ",")
         let html = htmlURL ?? "https://github.com/laldinsoft/latch/releases/tag/\(tag)"
         return Data("""
-        {"tag_name": "\(tag)", "name": "Latch 0.2.0", "draft": \(draft), "prerelease": \(prerelease),
+        {"tag_name": "\(tag)", "name": "Latch 0.4.0", "draft": \(draft), "prerelease": \(prerelease),
          "html_url": "\(html)", "assets": [\(list)], "body": "notes"}
         """.utf8)
     }
 
     func testReadsGitHubsLatestRelease() throws {
         let r = try UpdateFeed.parse(feed())
-        XCTAssertEqual(r.version, v("0.2.0"))
-        XCTAssertEqual(r.tag, "v0.2.0")
-        XCTAssertEqual(r.diskImage.absoluteString, "https://github.com/laldinsoft/latch/releases/download/v0.2.0/Latch.dmg")
+        XCTAssertEqual(r.version, v("0.4.0"))
+        XCTAssertEqual(r.tag, "v0.4.0")
+        XCTAssertEqual(r.diskImage.absoluteString, "https://github.com/laldinsoft/latch/releases/download/v0.4.0/Latch.dmg")
         XCTAssertEqual(r.checksum.lastPathComponent, "Latch.dmg.sha256")
         XCTAssertEqual(r.diskImageSize, 1)
-        XCTAssertEqual(r.page.absoluteString, "https://github.com/laldinsoft/latch/releases/tag/v0.2.0")
+        XCTAssertEqual(r.page.absoluteString, "https://github.com/laldinsoft/latch/releases/tag/v0.4.0")
         XCTAssertEqual(UpdateFeed.latestURL.absoluteString, "https://api.github.com/repos/laldinsoft/latch/releases/latest")
     }
 
+    /// The feed's html_url is never opened: the page is built from the repository and the tag.
     func testReleasePageNeverComesFromTheFeed() throws {
         for hostile in ["file:///System/Applications/Calculator.app", "x-custom-scheme://run", "//evil.example/x",
-                        "https://evil.example/laldinsoft/latch/releases/tag/v0.2.0", "javascript:alert(1)"] {
+                        "https://evil.example/laldinsoft/latch/releases/tag/v0.4.0", "javascript:alert(1)"] {
             let r = try UpdateFeed.parse(feed(htmlURL: hostile))
-            XCTAssertEqual(r.page.absoluteString, "https://github.com/laldinsoft/latch/releases/tag/v0.2.0", hostile)
+            XCTAssertEqual(r.page.absoluteString, "https://github.com/laldinsoft/latch/releases/tag/v0.4.0", hostile)
         }
     }
 
@@ -72,7 +71,8 @@ final class UpdateFeedTests: XCTestCase {
         for bad in ["1.2.3", "v1.2.3/../../x", "v1.2.3?x=1", "v1.2.3#x", "v1.2.3%2F", "v", "vv1.2", "v1.2.3-beta"] {
             XCTAssertNil(UpdateFeed.releasePage(tag: bad), bad)
         }
-        XCTAssertThrowsError(try UpdateFeed.parse(feed(tag: "0.2.0")))
+        // A tag without the "v" isn't a release this repo makes: refused as a whole.
+        XCTAssertThrowsError(try UpdateFeed.parse(feed(tag: "0.4.0")))
     }
 
     func testFileAssetsOnlyWhenAllowed() {
@@ -104,14 +104,14 @@ final class UpdateFeedTests: XCTestCase {
         XCTAssertThrowsError(try UpdateFeed.parse(feed(assets: ["Latch.dmg"]))) { error in
             XCTAssertEqual(error as? UpdateFeed.ParseError, .missingAsset("Latch.dmg.sha256"))
         }
-        XCTAssertThrowsError(try UpdateFeed.parse(feed(assets: ["TradingClock.dmg", "TradingClock.dmg.sha256"])),
-                             "another app's assets")
+        // Another app's assets are not ours.
+        XCTAssertThrowsError(try UpdateFeed.parse(feed(assets: ["TradingClock.dmg", "TradingClock.dmg.sha256"])))
         XCTAssertThrowsError(try UpdateFeed.parse(feed(scheme: "http")))
         XCTAssertThrowsError(try UpdateFeed.parse(feed(scheme: "ftp")))
     }
 
     func testReadsShasumLines() {
-        let hex = "b55e67781db50052d250d33ecedd51ace8d951ae9f1307457e93ef9deedb5cb5"
+        let hex = "2c4176f858be8e69f9672a45c388505025394fbb5247fd113d778c095df4765f"
         XCTAssertEqual(UpdateFeed.parseChecksum("\(hex)  Latch.dmg\n"), hex)
         XCTAssertEqual(UpdateFeed.parseChecksum(hex.uppercased()), hex)
         XCTAssertNil(UpdateFeed.parseChecksum(""))
@@ -119,7 +119,40 @@ final class UpdateFeedTests: XCTestCase {
         XCTAssertNil(UpdateFeed.parseChecksum(String(repeating: "g", count: 64)))
     }
 
-    // MARK: Timing
+    // MARK: When it may act
+
+    func testNothingHappensUnlessUnlocked() {
+        for phase in [LockPhase.locked, .authenticating(attempt: 1), .authenticating(attempt: 7)] {
+            XCTAssertFalse(UpdateTiming.mayAct(phase: phase, lockAskedAt: nil, now: 10_000), "\(phase)")
+            XCTAssertFalse(UpdateTiming.isQuiet(phase: phase, lockAskedAt: nil, unlockedSince: 0, now: 10_000), "\(phase)")
+        }
+        XCTAssertTrue(UpdateTiming.mayAct(phase: .unlocked, lockAskedAt: nil, now: 10_000))
+        XCTAssertTrue(UpdateTiming.isQuiet(phase: .unlocked, lockAskedAt: nil, unlockedSince: 0, now: 10_000))
+    }
+
+    /// A lock asked for from the menu waits for the menu to close and expires 2 s after the click:
+    /// until then it may still start.
+    func testALockAskedForHoldsEverythingForItsTwoSeconds() {
+        XCTAssertEqual(LockTiming.deferredLockLimit, 2)
+        XCTAssertFalse(UpdateTiming.mayAct(phase: .unlocked, lockAskedAt: 1000, now: 1000))
+        XCTAssertFalse(UpdateTiming.mayAct(phase: .unlocked, lockAskedAt: 1000, now: 1002))
+        XCTAssertTrue(UpdateTiming.mayAct(phase: .unlocked, lockAskedAt: 1000, now: 1002.01))
+    }
+
+    /// A lock asked for restarts the minute, even one that never started.
+    func testAnInstallNobodyIsWaitingOnWaitsAMinuteAfterALockRequest() {
+        XCTAssertFalse(UpdateTiming.isQuiet(phase: .unlocked, lockAskedAt: 1000, unlockedSince: 0, now: 1003))
+        XCTAssertFalse(UpdateTiming.isQuiet(phase: .unlocked, lockAskedAt: 1000, unlockedSince: 0, now: 1059.9))
+        XCTAssertTrue(UpdateTiming.isQuiet(phase: .unlocked, lockAskedAt: 1000, unlockedSince: 0, now: 1060))
+        XCTAssertFalse(UpdateTiming.isQuiet(phase: .unlocked, lockAskedAt: 1000, unlockedSince: 1050, now: 1100), "unlocked 50 s ago")
+    }
+
+    func testAnInstallNobodyIsWaitingOnWaitsAMinuteAfterUnlocking() {
+        XCTAssertFalse(UpdateTiming.isQuiet(phase: .unlocked, lockAskedAt: nil, unlockedSince: 1000, now: 1000))
+        XCTAssertFalse(UpdateTiming.isQuiet(phase: .unlocked, lockAskedAt: nil, unlockedSince: 1000, now: 1059.9))
+        XCTAssertTrue(UpdateTiming.isQuiet(phase: .unlocked, lockAskedAt: nil, unlockedSince: 1000, now: 1060))
+        XCTAssertEqual(UpdateTiming.settle, 60)
+    }
 
     func testDailyCheck() {
         let now = Date(timeIntervalSince1970: 1_800_000_000)

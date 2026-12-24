@@ -53,13 +53,13 @@ public struct ReleaseInfo: Equatable, Sendable {
     public static let checksumName = "Latch.dmg.sha256"
 }
 
-/// The most the updater will read of each thing it downloads. Curtain's image, the
-/// nearest sibling, is under 2 MB; the caps leave plenty of room and stop a broken or
-/// hostile server from filling memory or the disk before the signature check could refuse it.
+/// The most the updater will read of each thing it downloads. Curtain's image, the nearest
+/// sibling, is about 1.1 MB; the caps leave plenty of room and stop a broken or hostile server
+/// from filling memory or the disk before the signature check could refuse it.
 public enum UpdateLimits {
     public static let feedBytes = 1 << 20           // 1 MiB of release JSON
     public static let checksumBytes = 4 << 10       // 4 KiB for one shasum line
-    public static let diskImageBytes = 32 << 20     // 32 MiB, over 20 times today's image
+    public static let diskImageBytes = 32 << 20     // 32 MiB
 }
 
 public enum UpdateFeed {
@@ -133,11 +133,32 @@ public enum UpdateFeed {
     }
 }
 
-/// When the updater may swap the app and relaunch it.
+/// When the updater may show a window, install or relaunch.
+///
+/// A relaunch quits the app, and a quitting Latch lets go of the input: an update while locked
+/// would be an unlock without authentication. So nothing about an update happens unless Latch is
+/// unlocked, with no prompt up and no lock asked for.
 public enum UpdateTiming {
-    /// Only while unlocked and with no prompt up, for automatic and manual installs alike: a
-    /// relaunch while locked would drop the lock (the new copy starts unlocked).
-    public static func mayRelaunch(_ phase: LockPhase) -> Bool { phase == .unlocked }
+    /// How long Latch must have been unlocked before an install the user isn't waiting on (an
+    /// automatic one, or a click held over a lock) relaunches it. Someone who has just unlocked may
+    /// be about to lock again.
+    public static let settle: TimeInterval = 60
+
+    /// A window, or an install the user has just asked for: only while unlocked and no lock has been
+    /// asked for within `LockTiming.deferredLockLimit`. (A lock asked for inside an alert or menu
+    /// waits at most that long from the press, then either starts or is dropped.) Times are seconds
+    /// of the monotonic clock.
+    public static func mayAct(phase: LockPhase, lockAskedAt: TimeInterval?, now: TimeInterval) -> Bool {
+        phase == .unlocked && (lockAskedAt.map { now - $0 > LockTiming.deferredLockLimit } ?? true)
+    }
+
+    /// An automatic or held install: `mayAct`, and unlocked for at least `settle` seconds with no
+    /// lock asked for meanwhile (one that never started, because it expired, counts too).
+    public static func isQuiet(phase: LockPhase, lockAskedAt: TimeInterval?, unlockedSince: TimeInterval, now: TimeInterval,
+                               settle: TimeInterval = settle) -> Bool {
+        let since = max(unlockedSince, lockAskedAt ?? unlockedSince)
+        return mayAct(phase: phase, lockAskedAt: lockAskedAt, now: now) && now - since >= settle
+    }
 
     /// Whether a check is due: none yet, or the last was at least `interval` ago (or in
     /// the future, after a clock change).

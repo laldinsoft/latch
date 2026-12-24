@@ -11,7 +11,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private lazy var lock = LockController(input: input, auth: LocalAuthPrompt(), locator: SystemPromptLocator(),
                                            awake: PowerAssertion(), notice: LockedNotice(), system: SystemState())
     private let updateSettings = UpdateSettings()
-    private lazy var updater = Updater.live(settings: updateSettings, phase: { [unowned self] in lock.phase })
+    private let updatePrompts = AlertPrompts()
+    /// The updater's gate, kept here rather than in the lock code: when a lock was last asked for (a
+    /// deferred lock expires 2 s after the click), since when Latch has been unlocked, and how many
+    /// locks have been asked for or started.
+    private var lockAskedAt: TimeInterval?
+    private var unlockedSince = AppDelegate.now()
+    private var lockCount = 0
+    private lazy var updater = Updater.live(
+        settings: updateSettings, prompts: updatePrompts,
+        // Not while one of Latch's own alerts runs modally either: a quit from inside one may wait for it.
+        canAct: { [unowned self] in
+            NSApp.modalWindow == nil && UpdateTiming.mayAct(phase: lock.phase, lockAskedAt: lockAskedAt, now: Self.now())
+        },
+        isQuiet: { [unowned self] in
+            NSApp.modalWindow == nil
+                && UpdateTiming.isQuiet(phase: lock.phase, lockAskedAt: lockAskedAt, unlockedSince: unlockedSince, now: Self.now())
+        },
+        lockCount: { [unowned self] in lockCount })
     private var menu: MenuBarController?
     private var signalSources: [DispatchSourceSignal] = []
     private var shortcutAvailable = true
@@ -66,6 +83,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         lock.onPhaseChange = { [weak self] phase in
             NSLog("Latch: %@", String(describing: phase))
+            self?.lockPhaseChanged(phase)
             // Carbon never sees the shortcut's key-up while locked (QA S1).
             self?.shortcuts.resetPressState()
             self?.refreshMenu()
@@ -79,14 +97,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         let menu = MenuBarController(shortcut: shortcut, isDebugBuild: Self.isDebugBuild)
         // A lock asked for while the menu is still closing waits for it (and expires 2 s after the click).
-        menu.onLock = { [unowned self] in lock.lock(requestedAt: Self.now()) }
+        menu.onLock = { [unowned self] in askToLock() }
         menu.onUnlock = { [unowned self] in lock.unlockChosen() }
         menu.onAccess = { InputGuard.requestAccess() }
         menu.onToggleLogin = { [unowned self] in toggleLogin() }
         menu.onCheckForUpdates = { [unowned self] in Task { await updater.check(userInitiated: true) } }
         menu.onToggleAutoCheck = { [unowned self] in updateSettings.autoCheck.toggle(); refreshMenu() }
         menu.onToggleAutoInstall = { [unowned self] in updateSettings.autoInstall.toggle(); refreshMenu() }
-        menu.onInstallUpdate = { [unowned self] in Task { await updater.installPending() } }
+        menu.onInstallUpdate = { [unowned self] shown in
+            let click = lockCount  // at the click, not when the task runs
+            Task { await updater.installPending(shown: shown, click: click) }
+        }
         menu.onAbout = { [unowned self] in
             NSApp.activate()
             let credits = Strings.aboutCredits(shortcutAvailable ? shortcut : nil)
@@ -96,7 +117,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         menu.onOpenMenu = { [unowned self] in refreshMenu() }
         self.menu = menu
 
-        shortcuts.onPress = { [unowned self] in lock.lock(requestedAt: Self.now()) }
+        shortcuts.onPress = { [unowned self] in askToLock() }
         do {
             try shortcuts.install()
             try shortcuts.register(shortcut)
@@ -120,6 +141,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
         #endif
+    }
+
+    /// A lock from the menu or the shortcut. The update windows close and the updater sees the
+    /// request before the lock itself starts.
+    private func askToLock() {
+        // One reading, so the gate's two seconds and the deferred lock's end together.
+        let now = Self.now()
+        lockAskedAt = now
+        lockCount += 1
+        updatePrompts.dismissAll()
+        lock.lock(requestedAt: now)
+    }
+
+    private func lockPhaseChanged(_ phase: LockPhase) {
+        if phase == .unlocked {
+            unlockedSince = Self.now()
+        } else {
+            lockCount += 1
+            updatePrompts.dismissAll()
+        }
     }
 
     /// The monotonic clock the controller uses, in seconds.
@@ -229,7 +270,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // MARK: Menu
 
     private func refreshMenu() {
-        let installable = (updater.staged?.version ?? updater.pending?.version)?.description
+        let installable = updater.installed == nil ? updater.staged?.version ?? updater.pending?.version : nil
         menu?.update(phase: lock.phase, protection: lock.protection, hasAccess: InputGuard.hasAccess,
                      loginEnabled: LoginItemManager.isEnabled, loginNeedsApproval: LoginItemManager.needsApproval,
                      updateStatus: updater.statusText, autoCheck: updateSettings.autoCheck,
