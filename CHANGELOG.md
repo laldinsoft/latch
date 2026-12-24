@@ -2,7 +2,9 @@
 
 ## Unreleased
 
-First version, for trying out. Placeholder words and icon.
+First version, for trying out. Placeholder words.
+
+- The icon and the menu bar glyphs: a brass barrel bolt, drawn back while unlocked and shot while locked.
 
 - Control–Option–L, or the menu, locks the physical keyboard, trackpad and mouse. The screen stays on.
 - Esc shows macOS's Touch ID or password prompt; only a successful answer unlocks. Cancel, a failure or a

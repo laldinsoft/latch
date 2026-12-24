@@ -21,6 +21,9 @@ public enum Strings {
     public static let about = "About Latch"
     public static let quit = "Quit Latch"
     public static let debugSuffix = " (debug build)"
+    /// The menu bar glyph's accessibility words (the designer's placeholders).
+    public static let glyphOpen = "Latch: open"
+    public static let glyphLocked = "Latch: locked"
     public static func tooltip(_ shortcut: Shortcut) -> String { "Latch · \(shortcut.spoken) to lock, Esc to unlock" }
 
     // MARK: Menu, locked (only software can open it while locked)

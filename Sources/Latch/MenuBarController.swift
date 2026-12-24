@@ -115,9 +115,8 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         separators.last?.isHidden = locked
         lockedLine.isHidden = !locked
         unlockItem.isHidden = !locked
-        // Placeholder glyphs until the designer's: an open lock, a closed one.
-        let symbol = locked ? "lock.fill" : "lock.open"
-        item.button?.image = NSImage(systemSymbolName: symbol, accessibilityDescription: Strings.appName)
+        // The bolt: drawn back while unlocked, shot through the ring while locked (or prompting).
+        item.button?.image = latchGlyph(locked: locked)
         item.button?.toolTip = locked ? Strings.lockedLine : Strings.tooltip(shortcut)
     }
 

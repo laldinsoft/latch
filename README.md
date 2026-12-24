@@ -1,9 +1,8 @@
 # Latch
 
-<img src="docs/icon.png" width="128" align="right" alt="Latch icon (placeholder)">
+<img src="docs/icon.png" width="128" align="right" alt="Latch icon: a brass barrel bolt">
 
-> **Draft.** Latch is in development and has no release yet. The icon is a placeholder and the
-> wording will change.
+> **Draft.** Latch is in development and has no release yet. The wording will change.
 
 A small native macOS menu bar app that locks the keyboard, trackpad and mouse while the screen
 stays on. Whatever is on the screen keeps showing and keeps running; nobody at the Mac can type
@@ -102,7 +101,7 @@ judge Accessibility access by Terminal's grant instead of Latch's.
 | `Sources/LatchCore` | Pure logic: the lock's phases, which input passes when, the prompt's outcomes, the shortcut, every string, the update feed. Unit-tested. |
 | `Sources/Latch` | The app: the event tap on its own thread, the LocalAuthentication prompt, the menu, the message, keep-awake, the updater. |
 | `Tests` | `swift test`. The lock controller is tested with stand-ins for the tap and the prompt. |
-| `icon/` | `make-icon.swift` draws the (placeholder) icon in code; `build-icns.sh` packs `Resources/AppIcon.icns`. |
+| `icon/` | `make-icon.swift` draws the icon in code (with a hand-drawn 16 px); `build-icns.sh` packs `Resources/AppIcon.icns`; `glyphs/` holds the designer's rendering of the menu bar glyphs, which the tests check `MenuBarGlyph.swift` against. |
 | `scripts/` | `build.sh` assembles and signs the app; `release.sh` notarizes and builds the DMG. |
 
 ## License
