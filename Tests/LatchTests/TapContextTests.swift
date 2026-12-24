@@ -6,15 +6,34 @@ import XCTest
 /// The tap's own callback code, fed synthetic events. The events are created, never posted, and no
 /// tap is installed.
 final class TapContextTests: XCTestCase {
-    private func key(_ code: CGKeyCode, pid: Int64 = 0, down: Bool = true, mark: Int64 = 0) -> CGEvent {
+    private let prompt = CGRect(x: 900, y: 300, width: 260, height: 317)
+    private var centre: CGPoint { CGPoint(x: prompt.midX, y: prompt.midY) }
+
+    private func key(_ code: CGKeyCode, pid: Int64 = 0, down: Bool = true) -> CGEvent {
         let e = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: down)!
         e.setIntegerValueField(.eventSourceUnixProcessID, value: pid)
-        e.setIntegerValueField(.eventSourceUserData, value: mark)
+        return e
+    }
+
+    private func mouse(_ type: CGEventType, at p: CGPoint) -> CGEvent {
+        let e = CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: p, mouseButton: .left)!
+        e.setIntegerValueField(.eventSourceUnixProcessID, value: 0)
         return e
     }
 
     private func passes(_ context: TapContext, _ event: CGEvent, _ type: CGEventType = .keyDown) -> Bool {
         context.handle(type, event) != nil
+    }
+
+    /// Whether a mouse event passes. Compared with nil inside one call: the tap returns an unretained
+    /// reference to the event, and handing that to XCTest after the event is freed crashes the test.
+    private func admits(_ c: TapContext, _ type: CGEventType, at p: CGPoint) -> Bool {
+        let e = mouse(type, at: p)
+        return withExtendedLifetime(e) { c.handle(type, e) != nil }
+    }
+
+    private func routed(validFor ns: UInt64 = 60_000_000_000) -> PromptRouting {
+        PromptRouting(window: prompt, pid: 50, validUntil: clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + ns)
     }
 
     func testLockedDropsHardwareAndPassesSoftware() {
@@ -42,8 +61,7 @@ final class TapContextTests: XCTestCase {
         XCTAssertEqual(signals.last?.1, 8)
     }
 
-    /// Review finding 2, kept on purpose (QA L5): a silent main thread opens the tap; now the gap is
-    /// reported when the main thread is back.
+    /// The deliberate fail-open: a silent main thread opens the tap; the gap is reported when it's back.
     func testASilentMainThreadOpensTheTapAndTheGapIsReported() {
         let c = TapContext()
         c.apply(.blockAll, .none)
@@ -52,9 +70,7 @@ final class TapContextTests: XCTestCase {
         XCTAssertNil(c.beat(), "no gap to report")
         c.setHeartbeat(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - TapContext.heartbeatLimit - 2_000_000_000)
         XCTAssertTrue(passes(c, key(0)), "no heartbeat for over 10 s: everything passes")
-        let gap = c.beat()
-        XCTAssertNotNil(gap)
-        XCTAssertGreaterThan(gap ?? 0, 10)
+        XCTAssertGreaterThan(c.beat() ?? 0, 10)
         XCTAssertFalse(passes(c, key(0)), "the main thread is back: blocking again")
         XCTAssertNil(c.beat())
     }
@@ -67,53 +83,56 @@ final class TapContextTests: XCTestCase {
         XCTAssertNil(c.beat())
     }
 
-    /// QA L4: Latch's marked test events are seen and dropped, in every mode, and nothing else is
-    /// mistaken for them.
-    func testCoverageProbesAreSeenAndDropped() {
-        let c = TapContext()
-        for mode: TapMode in [.passAll, .blockAll, .prompt] {
-            c.apply(mode, .none)
-            c.startProbe(42)
-            XCTAssertEqual(c.probeResult(42), Coverage(keyboard: false, mouse: false))
-            XCTAssertFalse(passes(c, key(90, pid: 999, down: true, mark: 42)), "dropped even though software posted it")
-            XCTAssertFalse(passes(c, key(90, pid: 999, down: false, mark: 42), .keyUp))
-            let move = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: .zero, mouseButton: .left)!
-            move.setIntegerValueField(.eventSourceUserData, value: 42)
-            XCTAssertNil(c.handle(.mouseMoved, move))
-            XCTAssertEqual(c.probeResult(42), .full, "\(mode)")
-            XCTAssertEqual(c.probeResult(41), Coverage(keyboard: false, mouse: false), "another token")
-        }
-        c.apply(.passAll, .none)
-        XCTAssertTrue(passes(c, key(90, mark: 43)), "an unknown mark is an ordinary event")
-    }
+    // MARK: The prompt (QA L3, round 2)
 
-    /// Review round 2: a probe that arrives after a newer check started is still dropped.
-    func testALateProbeFromAnEarlierCheckIsStillDropped() {
-        let c = TapContext()
-        c.apply(.passAll, .none)
-        c.startProbe(1)
-        c.startProbe(2)
-        XCTAssertFalse(passes(c, key(90, pid: 999, mark: 1)), "never reaches the front app")
-        XCTAssertFalse(c.probeResult(2).keyboard, "and doesn't count for the new check")
-    }
+    /// Stands in for the window list at the moment of a click.
+    private final class Owner: @unchecked Sendable { var pid: Int32? ; init(_ pid: Int32?) { self.pid = pid } }
 
-    func testOnlyAKeyDownAndUpTogetherCountForTheKeyboard() {
-        let c = TapContext()
-        c.apply(.blockAll, .none)
-        c.startProbe(5)
-        _ = passes(c, key(90, down: true, mark: 5))
-        XCTAssertFalse(c.probeResult(5).keyboard)
-    }
-
-    /// QA L3: a routing sample past its time admits nothing.
-    func testAStaleRouteAdmitsNothingInTheTap() {
-        let c = TapContext()
-        let now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
-        c.apply(.prompt, PromptRouting(keyboardToPrompt: true, window: nil, validUntil: now + 60_000_000_000))
+    /// Round 2, `testRouteAtCallback`: Return and a click passed 100 ms after a sample even with the
+    /// prompt gone. Now Return never passes, and a click passes only if the window under the pointer
+    /// belongs to the prompt's process at that moment.
+    func testAClickIsCheckedAgainstTheWindowUnderThePointerNow() {
+        let owner = Owner(50)
+        let c = TapContext(windowOwnerAt: { _ in owner.pid })
+        c.apply(.prompt, routed())
         c.beat()
-        XCTAssertTrue(passes(c, key(0)), "a fresh route lets password keys through")
-        c.apply(.prompt, PromptRouting(keyboardToPrompt: true, window: nil, validUntil: now - 1))
-        XCTAssertFalse(passes(c, key(0)), "a stale one doesn't")
+        XCTAssertFalse(passes(c, key(36)), "Return: keys reach the prompt only through its own secure input")
+        XCTAssertTrue(admits(c, .leftMouseDown, at: centre))
+        XCTAssertTrue(admits(c, .leftMouseUp, at: centre))
+        owner.pid = 99   // the prompt went away; another app's window is there now
+        XCTAssertFalse(admits(c, .leftMouseDown, at: centre))
+        owner.pid = nil
+        XCTAssertFalse(admits(c, .leftMouseDown, at: centre))
+    }
+
+    func testOnlyAPressLetInIsCompleted() {
+        let owner = Owner(99)
+        let c = TapContext(windowOwnerAt: { _ in owner.pid })
+        c.apply(.prompt, routed())
+        c.beat()
+        XCTAssertFalse(admits(c, .leftMouseDown, at: centre))
+        XCTAssertFalse(admits(c, .leftMouseDragged, at: centre), "a refused press doesn't drag")
+        XCTAssertFalse(admits(c, .leftMouseUp, at: centre))
+        owner.pid = 50
+        XCTAssertTrue(admits(c, .leftMouseDown, at: centre))
+        XCTAssertTrue(admits(c, .leftMouseUp, at: CGPoint(x: 5, y: 5)), "released outside: still completes")
+        XCTAssertFalse(admits(c, .leftMouseUp, at: centre), "only once")
+    }
+
+    func testAStaleRouteAdmitsNoClick() {
+        let c = TapContext(windowOwnerAt: { _ in 50 })
+        c.apply(.prompt, PromptRouting(window: prompt, pid: 50, validUntil: clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - 1))
+        c.beat()
+        XCTAssertFalse(admits(c, .leftMouseDown, at: centre))
+    }
+
+    func testRightClicksNeverReachThePrompt() {
+        let c = TapContext(windowOwnerAt: { _ in 50 })
+        c.apply(.prompt, routed())
+        c.beat()
+        let right = CGEvent(mouseEventSource: nil, mouseType: .rightMouseDown, mouseCursorPosition: centre, mouseButton: .right)!
+        right.setIntegerValueField(.eventSourceUnixProcessID, value: 0)
+        XCTAssertFalse(withExtendedLifetime(right) { c.handle(.rightMouseDown, right) != nil })
     }
 
     func testClickUnlocksTurnsAClickIntoEsc() {
@@ -121,21 +140,23 @@ final class TapContextTests: XCTestCase {
         nonisolated(unsafe) var signals: [InputDecision.Signal] = []
         c.deliver = { s, _ in signals.append(s) }
         c.apply(.blockAll, .none, clickUnlocks: true)
-        let click = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: .zero, mouseButton: .left)!
-        click.setIntegerValueField(.eventSourceUnixProcessID, value: 0)
-        XCTAssertNil(c.handle(.leftMouseDown, click))
+        XCTAssertFalse(admits(c, .leftMouseDown, at: .zero))
         XCTAssertEqual(signals, [.escape])
     }
+
+    // MARK: Debug deadline
 
     func testTheDebugDeadlineOpensTheTapForGood() {
         let c = TapContext()
         c.apply(.blockAll, .none)
         c.setDeadline(clock_gettime_nsec_np(CLOCK_MONOTONIC) - 1)
         XCTAssertTrue(passes(c, key(0)))
-        for mode: TapMode in [.passAll, .blockAll, .prompt] {
-            c.apply(mode, .none)
-            c.beat()
-            XCTAssertTrue(passes(c, key(0)), "a later apply can't close it again")
+        for _ in 0..<100 {
+            for mode: TapMode in [.passAll, .blockAll, .prompt] {
+                c.apply(mode, .none)
+                c.beat()
+                XCTAssertTrue(passes(c, key(0)), "a later apply can't close it again")
+            }
         }
     }
 

@@ -42,20 +42,25 @@ final class LocalAuthPrompt: Authenticating {
     }
 }
 
-/// Finds the system prompt on screen: its one window (for clicks) and whether it has the keyboard.
-/// On a Mac with macOS 27.2 the prompt is `coreautha`, one window, 260 × 257 and then 260 × 317
-/// with the password field.
+/// Finds the system prompt on screen: its one window, for clicks. On macOS 27.2 the prompt is
+/// `coreautha`, one window, 260 × 257 and then 260 × 317 with the password field.
 @MainActor
 final class SystemPromptLocator: PromptLocating {
     /// Processes known to be the prompt. Only matches are remembered; a process that didn't match, or
-    /// whose path couldn't be read, is looked up again every time (QA L2).
+    /// whose path couldn't be read, is looked up again every time.
     private var prompts: Set<pid_t> = []
+    /// Windows already on screen when this prompt was asked for: none of them is it.
     private var windowsBefore: Set<Int> = []
+    #if DEBUG
     private var logged: Set<String> = []
+    #endif
 
     func promptStarted() {
         prompts = []
         windowsBefore = Set(Self.windowList().compactMap { ($0[kCGWindowNumber as String] as? NSNumber)?.intValue })
+        #if DEBUG
+        logged = []
+        #endif
     }
 
     func routing(validUntil: UInt64) -> PromptRouting {
@@ -68,26 +73,21 @@ final class SystemPromptLocator: PromptLocating {
                   let bounds = CGRect(dictionaryRepresentation: boundsDict as CFDictionary) else { continue }
             let alpha = (w[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1
             let isPrompt = isAuthenticationUI(pid)
-            infos.append(WindowInfo(number: number, pid: pid, bounds: bounds, alpha: alpha, isPromptProcess: isPrompt))
-            if isPrompt {
-                note("prompt window: pid \(pid) \(Self.path(of: pid) ?? "?") \(bounds)")
-            } else if !windowsBefore.contains(number), alpha > 0 {
-                // A window that appeared during the prompt from a process Latch doesn't know: logged
-                // once, so a prompt drawn by another process shows up in the logs.
-                note("other window during the prompt: pid \(pid) \(Self.path(of: pid) ?? "?") \(bounds)")
-            }
+            infos.append(WindowInfo(number: number, pid: pid, bounds: bounds, alpha: alpha, isPromptProcess: isPrompt,
+                                    existedBefore: windowsBefore.contains(number)))
+            #if DEBUG
+            if isPrompt { note("prompt window: pid \(pid) \(bounds)\(windowsBefore.contains(number) ? " (already there)" : "")") }
+            #endif
         }
         let pick = PromptPick.choose(infos, screens: screens)
+        #if DEBUG
         switch pick {
-        case .ambiguous(let count): note("prompt ambiguous: \(count) candidate windows; nothing passes")
-        case .found(_, let blocker?): note("prompt covered by pid \(blocker.pid) \(Self.path(of: blocker.pid) ?? "?") \(blocker.bounds); no clicks pass")
+        case .ambiguous(let count): note("prompt ambiguous: \(count) candidate windows; no clicks pass")
+        case .found(_, let blocker?): note("prompt covered by pid \(blocker.pid) \(blocker.bounds); no clicks pass")
         default: break
         }
-        let front = NSWorkspace.shared.frontmostApplication?.processIdentifier
-        let secure = SystemState.secureInputOwnerPID()
-        let routing = pick.routing(frontmostPID: front, secureInputPID: secure, validUntil: validUntil)
-        note("keyboard: front \(front.map { "\($0) \(Self.path(of: $0) ?? "?")" } ?? "none"), secure input \(secure.map(String.init) ?? "off") → \(routing.keyboardToPrompt ? "prompt" : "dropped")")
-        return routing
+        #endif
+        return pick.routing(validUntil: validUntil)
     }
 
     func pointerLocation() -> CGPoint? { CGEvent(source: nil)?.location }
@@ -117,11 +117,13 @@ final class SystemPromptLocator: PromptLocating {
         }
     }
 
-    /// Each distinct line once per launch.
+    #if DEBUG
+    /// Debug builds: each distinct line once per prompt (no paths, no other apps' details).
     private func note(_ line: String) {
-        guard logged.insert(line).inserted else { return }
+        guard logged.count < 50, logged.insert(line).inserted else { return }
         NSLog("Latch: %@", line)
     }
+    #endif
 
     static func path(of pid: pid_t) -> String? {
         var buffer = [CChar](repeating: 0, count: 4 * Int(MAXPATHLEN))

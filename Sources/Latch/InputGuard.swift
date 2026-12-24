@@ -3,7 +3,7 @@ import ApplicationServices
 import LatchCore
 import os
 
-/// Runs work on the main thread from the main run loop, in its common modes (QA L5).
+/// Runs work on the main thread from the main run loop, in its common modes.
 ///
 /// `DispatchQueue.main.async` blocks wait while another main-queue block is running, and an alert's
 /// `runModal` inside such a block is exactly that, so Esc would wait for the alert to close. Blocks
@@ -16,15 +16,21 @@ enum MainRunLoop {
     }
 }
 
+/// What the system reports about Latch's own tap.
+struct TapReport: Equatable {
+    var enabled: Bool
+    var coverage: Coverage
+}
+
 /// The event tap. While locked it drops every event from the physical keyboard, trackpad and mouse
-/// and lets through events that software posts (automation, agents, Screen Sharing, and remappers
-/// that repost keys). The rules are `InputFilter`'s; this class only reads events and applies them.
+/// and lets through events that software posts (automation, agents, and remappers that repost keys).
+/// The rules are `InputFilter`'s; this class only reads events and applies them.
 ///
 /// The tap runs on its own thread with its own run loop, so a busy main thread never stalls input
 /// decisions. A heartbeat proves the main thread can still act on Esc: a background timer asks the
 /// main run loop to beat once a second, by the same route Esc takes. If no beat arrives for 10 s the
-/// tap lets everything through until one does, and the gap is reported. If this process is suspended
-/// or killed, macOS disables or removes the tap.
+/// tap lets everything through until one does. If this process is suspended or killed, macOS
+/// disables or removes the tap.
 @MainActor
 final class InputGuard: InputBlocking {
     private let context = TapContext()
@@ -100,33 +106,25 @@ final class InputGuard: InputBlocking {
         context.apply(mode, routing, generation: generation, clickUnlocks: clickUnlocks)
     }
 
-    /// Posts one key down and up (F20, which does nothing by default) and one pointer move to where
-    /// the pointer already is, each marked with a random token, at the point where hardware events
-    /// enter. The tap recognises its own marks and drops them, whatever its mode. If one didn't arrive,
-    /// that part of the input isn't covered (QA L4). If a probe were ever not dropped, it would reach
-    /// the front app as an F20 or a zero-distance move.
-    func checkCoverage(_ done: @escaping @MainActor (Coverage) -> Void) {
-        let token = Int64.random(in: 1...Int64.max)
-        context.startProbe(token)
-        let source = CGEventSource(stateID: .hidSystemState)
-        var posted = true
-        for down in [true, false] {
-            guard let key = CGEvent(keyboardEventSource: source, virtualKey: 90, keyDown: down) else { posted = false; continue }
-            key.setIntegerValueField(.eventSourceUserData, value: token)
-            key.post(tap: .cghidEventTap)
+    /// What the system's list of event taps says about this process's filtering tap at the HID point:
+    /// enabled, and which input its mask holds. Nil if it isn't in the list. Reads configuration only;
+    /// posts nothing (QA L4, round 2).
+    func inspect() -> TapReport? {
+        guard context.port != nil else { return nil }
+        var count: UInt32 = 0
+        guard CGGetEventTapList(0, nil, &count) == .success, count > 0 else { return nil }
+        var taps = [CGEventTapInformation](repeating: CGEventTapInformation(), count: Int(count))
+        guard CGGetEventTapList(count, &taps, &count) == .success else { return nil }
+        let me = getpid()
+        let ours = taps.prefix(Int(count)).filter {
+            $0.tappingProcess == me && $0.tapPoint == .cghidEventTap && $0.options == .defaultTap
         }
-        let here = CGEvent(source: nil)?.location ?? .zero
-        if let move = CGEvent(mouseEventSource: source, mouseType: .mouseMoved, mouseCursorPosition: here, mouseButton: .left) {
-            move.setIntegerValueField(.eventSourceUserData, value: token)
-            move.post(tap: .cghidEventTap)
-        } else {
-            posted = false
-        }
-        let context = self.context
-        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + LockTiming.coverageProbeWait) {
-            let seen = context.probeResult(token)
-            MainRunLoop.perform { done(posted ? seen : Coverage(keyboard: seen.keyboard && posted, mouse: seen.mouse && posted)) }
-        }
+        guard !ours.isEmpty else { return nil }
+        // There should be one; if there are more, the weakest decides.
+        return TapReport(enabled: ours.allSatisfy(\.enabled),
+                         coverage: ours.map { Coverage(mask: $0.eventsOfInterest) }.reduce(.full) {
+                             Coverage(keyboard: $0.keyboard && $1.keyboard, mouse: $0.mouse && $1.mouse)
+                         })
     }
 
     /// Debug builds: from this moment the tap passes everything and is switched off, whatever the
@@ -168,11 +166,8 @@ final class TapContext: @unchecked Sendable {
         var heartbeat: UInt64?
         /// The tap let something through because the heartbeat was late, since the last beat.
         var stalled = false
-        var probeToken: Int64 = 0
-        /// Earlier tokens, so a probe event that arrives after a newer check started is still
-        /// recognised and dropped rather than reaching the front app (review round 2).
-        var oldProbeTokens: [Int64] = []
-        var probeKeyDown = false, probeKeyUp = false, probeMouse = false
+        /// A left-button press on the prompt was let through and not yet released.
+        var pressInProgress = false
     }
 
     /// If the main thread stops answering for this long while locked, the tap passes everything
@@ -183,6 +178,13 @@ final class TapContext: @unchecked Sendable {
     private let state = OSAllocatedUnfairLock(uncheckedState: State())
     /// Hands a signal, with the generation it was captured in, to the main thread.
     var deliver: (@Sendable (InputDecision.Signal, Int) -> Void)?
+    /// The process owning the topmost visible window under a point, read at the moment of a click on
+    /// the tap's thread. Replaced in tests.
+    let windowOwnerAt: @Sendable (CGPoint) -> Int32?
+
+    init(windowOwnerAt: @escaping @Sendable (CGPoint) -> Int32? = { TapContext.windowOwner(at: $0) }) {
+        self.windowOwnerAt = windowOwnerAt
+    }
 
     var port: CFMachPort? {
         get { state.withLockUnchecked { $0.port } }
@@ -193,12 +195,13 @@ final class TapContext: @unchecked Sendable {
 
     func apply(_ mode: TapMode, _ routing: PromptRouting, generation: Int = 0, clickUnlocks: Bool = false) {
         state.withLockUnchecked {
+            if $0.mode != mode || $0.routing.pid != routing.pid { $0.pressInProgress = false }
             $0.mode = mode; $0.routing = routing; $0.generation = generation; $0.clickUnlocks = clickUnlocks
         }
     }
 
-    /// The main thread is alive. Returns the length of the gap, in seconds, if the tap had to let input
-    /// through because of it.
+    /// The main thread is alive. Returns the time since the previous beat, in seconds, if the tap had
+    /// to let input through meanwhile.
     @discardableResult
     func beat() -> TimeInterval? {
         let now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
@@ -222,48 +225,24 @@ final class TapContext: @unchecked Sendable {
         if let port { CGEvent.tapEnable(tap: port, enable: false) }
     }
 
-    func startProbe(_ token: Int64) {
-        state.withLockUnchecked { s in
-            if s.probeToken != 0 { s.oldProbeTokens = Array((s.oldProbeTokens + [s.probeToken]).suffix(4)) }
-            s.probeToken = token; s.probeKeyDown = false; s.probeKeyUp = false; s.probeMouse = false
-        }
-    }
-
-    func probeResult(_ token: Int64) -> Coverage {
-        state.withLockUnchecked { s in
-            guard s.probeToken == token else { return Coverage(keyboard: false, mouse: false) }
-            return Coverage(keyboard: s.probeKeyDown && s.probeKeyUp, mouse: s.probeMouse)
-        }
-    }
-
     /// Runs on the tap's thread for every event.
     func handle(_ type: CGEventType, _ event: CGEvent) -> Unmanaged<CGEvent>? {
         let uptime = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
-        let mark = event.getIntegerValueField(.eventSourceUserData)
         let kind = InputEvent.Kind(cgEventType: type.rawValue)
-        let snapshot = state.withLockUnchecked { s -> (TapMode, PromptRouting, Bool, Bool, CFMachPort?, Int, Bool)? in
-            // Latch's own coverage probe: note it and drop it, in every mode.
-            if s.probeToken != 0, mark == s.probeToken {
-                switch kind {
-                case .keyDown: s.probeKeyDown = true
-                case .keyUp: s.probeKeyUp = true
-                case .mouseMoved: s.probeMouse = true
-                default: break
-                }
-                return nil
-            }
-            if mark != 0, s.oldProbeTokens.contains(mark) { return nil }
+        let (mode, routing, open, clickUnlocks, port, generation, pressing) = state.withLockUnchecked {
+            s -> (TapMode, PromptRouting, Bool, Bool, CFMachPort?, Int, Bool) in
             let expired = s.deadline.map { clock_gettime_nsec_np(CLOCK_MONOTONIC) >= $0 } ?? false
             if expired { s.forcedOpen = true; s.mode = .passAll }
             // A silent main thread opens the tap for as long as it stays silent.
             let hung = s.mode != .passAll && (s.heartbeat.map { uptime > $0 && uptime - $0 > Self.heartbeatLimit } ?? false)
             if hung { s.stalled = true }
-            return (s.mode, s.routing.current(atUptime: uptime), s.forcedOpen || hung, s.clickUnlocks, s.port, s.generation, hung)
+            return (s.mode, s.routing.current(atUptime: uptime), s.forcedOpen || hung, s.clickUnlocks, s.port, s.generation,
+                    s.pressInProgress)
         }
-        guard let (mode, routing, open, clickUnlocks, port, generation, _) = snapshot else { return nil }
         switch type {
         case .tapDisabledByTimeout, .tapDisabledByUserInput:
-            // macOS switches a slow tap off; switch it straight back on while it has work to do.
+            // macOS switches a slow tap off; switch it straight back on while it has work to do. The
+            // watchdog reads the tap's state back every second.
             if mode != .passAll, !open, let port { CGEvent.tapEnable(tap: port, enable: true) }
             return Unmanaged.passUnretained(event)
         default:
@@ -279,7 +258,17 @@ final class TapContext: @unchecked Sendable {
             // Software posts carry the poster's process ID; the keyboard, trackpad and mouse carry none.
             sourcePID: Int32(truncatingIfNeeded: event.getIntegerValueField(.eventSourceUnixProcessID)),
             location: event.location)
-        let decision = InputFilter.decide(input, mode: mode, routing: routing, clickUnlocks: clickUnlocks)
+        let owner = windowOwnerAt
+        let decision = InputFilter.decide(input, mode: mode, routing: routing, clickUnlocks: clickUnlocks,
+                                          pressInProgress: pressing,
+                                          promptUnderPointer: { point in routing.pid != nil && owner(point) == routing.pid })
+        if mode == .prompt, input.isFromHardware {
+            switch kind {
+            case .mouseDown: state.withLockUnchecked { $0.pressInProgress = decision.pass }
+            case .mouseUp: state.withLockUnchecked { $0.pressInProgress = false }
+            default: break
+            }
+        }
         if let signal = decision.signal { send(signal, generation: generation) }
         return decision.pass ? Unmanaged.passUnretained(event) : nil
     }
@@ -300,6 +289,21 @@ final class TapContext: @unchecked Sendable {
 
     /// The main thread has taken the waiting touch; the next one may be sent.
     func touchHandled() { state.withLockUnchecked { $0.touchPending = false } }
+
+    /// The window list, read at the moment of a click (front to back). Only called for a plain left
+    /// click inside the prompt's last known window, so its cost is paid once per click.
+    static func windowOwner(at point: CGPoint) -> Int32? {
+        let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
+        for w in list {
+            guard let pid = (w[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
+                  let boundsDict = w[kCGWindowBounds as String] as? NSDictionary,
+                  let bounds = CGRect(dictionaryRepresentation: boundsDict as CFDictionary),
+                  (w[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1 > 0,
+                  bounds.contains(point) else { continue }
+            return pid
+        }
+        return nil
+    }
 }
 
 /// The tap's thread: one run loop holding the tap's source, running until stopped.

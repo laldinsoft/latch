@@ -32,32 +32,30 @@ public enum Strings {
 
     // MARK: Menu, locked (only software can open it while locked)
     public static let lockedLine = "Locked · press Esc to unlock"
-    public static let checkingLine = "Locking…"
     public static let pausedLockScreenLine = "Not blocking while the Mac's lock screen is up"
     public static let pausedAwayLine = "Not blocking while another user has the screen"
-    public static let pausedUnknownLine = "Not blocking: Latch can't confirm this desktop is on screen"
+    public static let pausedUnknownLine = "Not blocking: Latch can't tell whether your desktop is back"
     public static func typingLeaksLine(_ owner: String?) -> String {
         "Typing reaches \(owner ?? "another app") (secure typing is on) · click to unlock"
     }
-    public static let handingOverLine = "Locking the Mac with macOS's lock screen…"
-    public static let unverifiedLine = "Locked, but Latch can't confirm it's catching every key · click to unlock"
     public static let unlockItem = "Unlock…"
+    /// Shown while Latch can't tell whether the desktop is back: choosing it says it is.
+    public static let blockAgainItem = "Block Again"
 
     // MARK: On screen while locked
     public static let lockedNotice = "Locked · press Esc"
     public static let stillLockedNotice = "Still locked · press Esc to try again"
-    public static let promptUnavailableNotice = "Couldn't show the unlock prompt · press Esc to try again"
-    /// Shown for as long as another app's secure input hides typing from Latch (QA L4).
+    public static let promptUnavailableNotice = "Couldn't show the unlock prompt · still locked · press Esc to try again"
+    /// Shown for as long as another app's secure input hides typing from Latch.
     public static func typingLeaksNotice(_ owner: String?) -> String {
         "Typing isn't blocked: \(owner ?? "another app") turned on secure typing · click to unlock"
     }
-    /// Latch's main thread didn't answer for a while, so the tap let everything through (QA L5).
+    /// Shown for as long as Latch can't tell whether the desktop is back (QA L1, round 2).
+    public static let pausedUnknownNotice = "Latch isn't blocking: it can't tell whether your desktop is back · choose Block Again from its menu"
+    /// Latch's main thread didn't answer for a while, and the tap let input through for part of it.
     public static func stalledNotice(seconds: Int) -> String {
-        "Latch wasn't blocking for \(seconds) s · locked again now"
+        "Latch didn't respond for about \(seconds) s, and input may have got through meanwhile"
     }
-    public static let handingOverNotice = "The unlock prompt isn't working · locking with macOS instead"
-    public static let unverifiedNotice = "Latch can't confirm it's catching every key · click to unlock"
-    public static let handOverFailedNotice = "Couldn't lock with macOS either · press Esc to try the prompt again"
 
     // MARK: The system prompt ("“Latch” is trying to …")
     public static let promptReason = "unlock the keyboard and trackpad"
@@ -88,11 +86,8 @@ public enum Strings {
     public static let notCoveredTitle = "Latch didn't lock"
     public static func notCovered(_ coverage: Coverage) -> String {
         let what = !coverage.keyboard && !coverage.mouse ? "the keyboard or the trackpad" : (!coverage.keyboard ? "the keyboard" : "the trackpad and mouse")
-        return "Latch couldn't confirm that it blocks \(what), so it let go at once."
+        return "macOS didn't report Latch's block as covering \(what), so Latch let go at once."
     }
-    public static let handedOverTitle = "Latch handed over to the macOS lock screen"
-    public static let handedOver =
-        "The unlock prompt couldn't be shown or used several times in a row, so Latch locked the Mac with the macOS lock screen and let go. You unlocked macOS itself."
 
     // MARK: About
     public static func aboutCredits(_ shortcut: Shortcut?) -> String {

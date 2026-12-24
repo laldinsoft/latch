@@ -78,14 +78,18 @@ public struct WindowInfo: Equatable, Sendable {
     public var alpha: Double
     /// Its process is the system's authentication interface (`PromptProcess`).
     public var isPromptProcess: Bool
+    /// It was already on screen before this prompt was asked for, so it isn't this prompt.
+    public var existedBefore: Bool
 
-    public init(number: Int, pid: Int32, bounds: CGRect, alpha: Double = 1, isPromptProcess: Bool) {
-        self.number = number; self.pid = pid; self.bounds = bounds; self.alpha = alpha; self.isPromptProcess = isPromptProcess
+    public init(number: Int, pid: Int32, bounds: CGRect, alpha: Double = 1, isPromptProcess: Bool, existedBefore: Bool = false) {
+        self.number = number; self.pid = pid; self.bounds = bounds; self.alpha = alpha
+        self.isPromptProcess = isPromptProcess; self.existedBefore = existedBefore
     }
 }
 
-/// Which window, if any, is the prompt (QA L3). Exactly one plausible window of the prompt's process
-/// counts. Clicks go to it only if no other process's window is in front of it where they overlap.
+/// Which window, if any, is the prompt (QA L3). Exactly one plausible window of the prompt's process,
+/// new since the prompt was asked for, counts. Clicks go to it only if no other process's window is in
+/// front of it where they overlap, and the tap checks the window under the pointer again at each click.
 public enum PromptPick: Equatable, Sendable {
     case none
     /// More than one plausible prompt window: nothing passes.
@@ -96,7 +100,8 @@ public enum PromptPick: Equatable, Sendable {
     /// `windows` front to back, as the window list returns them.
     public static func choose(_ windows: [WindowInfo], screens: [CGRect]) -> PromptPick {
         let candidates = windows.indices.filter {
-            windows[$0].isPromptProcess && windows[$0].alpha > 0 && PromptProcess.isPlausibleWindow(windows[$0].bounds, screens: screens)
+            let w = windows[$0]
+            return w.isPromptProcess && !w.existedBefore && w.alpha > 0 && PromptProcess.isPlausibleWindow(w.bounds, screens: screens)
         }
         guard let index = candidates.first else { return .none }
         guard candidates.count == 1 else { return .ambiguous(count: candidates.count) }
@@ -107,11 +112,16 @@ public enum PromptPick: Equatable, Sendable {
         return .found(prompt, occludedBy: blocker)
     }
 
-    /// The routing this pick allows. The keyboard goes to the prompt only if its own process is
-    /// frontmost or holds secure input; the click route only if nothing else is in front of it.
-    public func routing(frontmostPID: Int32?, secureInputPID: Int32?, validUntil: UInt64) -> PromptRouting {
-        guard case .found(let prompt, let blocker) = self else { return PromptRouting(validUntil: validUntil) }
-        let keyboard = frontmostPID == prompt.pid || secureInputPID == prompt.pid
-        return PromptRouting(keyboardToPrompt: keyboard, window: blocker == nil ? prompt.bounds : nil, validUntil: validUntil)
+    /// The routing this pick allows: a click route only if nothing else is in front of the prompt.
+    public func routing(validUntil: UInt64) -> PromptRouting {
+        guard case .found(let prompt, nil) = self else { return PromptRouting(validUntil: validUntil) }
+        return PromptRouting(window: prompt.bounds, pid: prompt.pid, validUntil: validUntil)
+    }
+
+    /// At the moment of a click: is the topmost visible window under `point` the prompt's process's?
+    /// `windows` front to back.
+    public static func ownerIsPrompt(at point: CGPoint, in windows: [WindowInfo], promptPID: Int32) -> Bool {
+        guard let top = windows.first(where: { $0.alpha > 0 && $0.bounds.contains(point) }) else { return false }
+        return top.pid == promptPID
     }
 }

@@ -2,57 +2,90 @@ import CoreGraphics
 import XCTest
 @testable import LatchCore
 
-/// QA L1 (desktop state) and L2/L3 (which window is the prompt).
+/// The desktop tracker (QA L1, rounds 1 and 2) and which window is the prompt (L2, L3).
 final class DesktopAndPickTests: XCTestCase {
-    private let t0: TimeInterval = 1_000
-
-    private func evidence(onConsole: Bool? = true, loginDone: Bool? = true, key: Bool? = false, seen: Bool = false,
-                          screen: ScreenNotice? = nil, session: SessionNotice? = nil, at: TimeInterval = 0) -> DesktopEvidence {
-        DesktopEvidence(onConsole: onConsole, loginDone: loginDone, screenLockKey: key, screenLockKeySeen: seen,
-                        screenNotice: screen, sessionNotice: session, now: t0 + at)
-    }
+    private let desk = DesktopReading(onConsole: true, screenLockKey: false, loginWindowFront: false)
+    private let lockKey = DesktopReading(onConsole: true, screenLockKey: true, loginWindowFront: false)
+    private let loginFront = DesktopReading(onConsole: true, screenLockKey: false, loginWindowFront: true)
 
     // MARK: Desktop
 
     func testActiveOnlyOnPositiveEvidence() {
-        XCTAssertEqual(Desktop.state(evidence()), .active)
-        for missing in [evidence(onConsole: nil), evidence(loginDone: nil), evidence(key: nil)] {
-            guard case .unknown = Desktop.state(missing) else { return XCTFail("\(missing)") }
+        var t = DesktopTracker()
+        XCTAssertEqual(t.read(desk, at: 0), .active)
+        guard case .unknown = t.read(DesktopReading(onConsole: nil), at: 1) else { return XCTFail() }
+    }
+
+    func testAwayAndLockScreen() {
+        var t = DesktopTracker()
+        XCTAssertEqual(t.read(DesktopReading(onConsole: false), at: 0), .away)
+        t = DesktopTracker()
+        XCTAssertEqual(t.read(lockKey, at: 0), .screenLocked)
+        t = DesktopTracker()
+        XCTAssertEqual(t.read(loginFront, at: 0), .screenLocked)
+    }
+
+    /// QA round 2, `testMissedUnlockWhileEngaged`: "locked" delivered, "unlocked" missed, back on the
+    /// desktop. Was: 120 of 120 ticks passed everything silently. Now Latch can't tell, says so (the
+    /// controller keeps a message up), and never takes the absent key for "unlocked".
+    func testAMissedUnlockNoticeIsUnknownNeverActive() {
+        var t = DesktopTracker()
+        t.screenLockedNotice(at: 0)
+        XCTAssertEqual(t.read(desk, at: 1), .screenLocked, "within the grace")
+        for s in stride(from: 6.0, through: 600, by: 60) {
+            guard case .unknown = t.read(desk, at: s) else { return XCTFail("\(s) s: \(t.state)") }
         }
     }
 
-    func testAwayAndLoginWindowAndLockScreen() {
-        XCTAssertEqual(Desktop.state(evidence(onConsole: false)), .away)
-        XCTAssertEqual(Desktop.state(evidence(loginDone: false)), .screenLocked)
-        XCTAssertEqual(Desktop.state(evidence(key: true)), .screenLocked)
+    /// QA round 2, `testKeyDisappearsDuringLockScreen`: the key seen, then absent while the screen is
+    /// still locked. Was: blocking resumed at 5 s. An absent key proves nothing.
+    func testAnAbsentKeyIsntUnlocked() {
+        var t = DesktopTracker()
+        XCTAssertEqual(t.read(lockKey, at: 0), .screenLocked)
+        XCTAssertEqual(t.read(desk, at: 2), .screenLocked)
+        guard case .unknown = t.read(desk, at: 6) else { return XCTFail("\(t.state)") }
     }
 
-    /// QA L1, reproduction 1: "locked" delivered, "unlocked" missed, a lock asked for a second later.
-    /// Without having seen the key on this macOS, Latch can't tell: unknown, so it won't claim a lock.
-    func testAMissedUnlockNoticeIsUnknownUntilTheKeyIsTrusted() {
-        let locked = ScreenNotice.locked(t0)
-        XCTAssertEqual(Desktop.state(evidence(screen: locked, at: 1)), .screenLocked, "within the lag")
-        guard case .unknown = Desktop.state(evidence(screen: locked, at: 6)) else { return XCTFail() }
-        XCTAssertEqual(Desktop.state(evidence(seen: true, screen: locked, at: 6)), .active,
-                       "the key works on this Mac and says unlocked: the notice was missed")
-        XCTAssertEqual(Desktop.state(evidence(screen: .unlocked(t0 + 3), at: 6)), .active)
+    /// The better sign the brief asked for: `loginwindow` in front means the lock screen; seen to
+    /// leave the front, the desktop is back, with or without the "unlocked" notice.
+    func testLoginWindowLeavingTheFrontMeansTheDesktopIsBack() {
+        var t = DesktopTracker()
+        t.screenLockedNotice(at: 0)
+        XCTAssertEqual(t.read(loginFront, at: 1), .screenLocked)
+        XCTAssertEqual(t.read(loginFront, at: 300), .screenLocked, "as long as it's in front")
+        XCTAssertEqual(t.read(desk, at: 301), .active, "the unlocked notice was missed; loginwindow left")
+        XCTAssertFalse(t.inSpell)
     }
 
-    /// QA L1, reproduction 3: macOS locked, and a dictionary without the private key. Never blocked.
-    func testTheLockScreenIsNeverTakenForTheDesktopWithoutTheKey() {
-        let locked = ScreenNotice.locked(t0)
-        for at in [0.0, 6, 60, 3600] {
-            XCTAssertNotEqual(Desktop.state(evidence(key: false, screen: locked, at: at)), .active, "\(at) s")
-        }
+    func testUnknownFrontmostIsNoEvidence() {
+        var t = DesktopTracker()
+        XCTAssertEqual(t.read(loginFront, at: 0), .screenLocked)
+        let noFront = DesktopReading(onConsole: true, screenLockKey: false, loginWindowFront: nil)
+        XCTAssertEqual(t.read(noFront, at: 1), .screenLocked)
+        guard case .unknown = t.read(noFront, at: 10) else { return XCTFail() }
     }
 
-    /// QA L1, reproduction 4: a session resignation isn't undone by a dictionary that still says
-    /// "on console" a moment later; after the lag the documented key decides.
-    func testASessionResignationOutweighsALaggingDictionary() {
-        let resigned = SessionNotice(active: false, at: t0)
-        XCTAssertEqual(Desktop.state(evidence(onConsole: true, session: resigned, at: 1)), .away)
-        XCTAssertEqual(Desktop.state(evidence(onConsole: true, session: resigned, at: 6)), .active)
-        XCTAssertEqual(Desktop.state(evidence(onConsole: false, session: resigned, at: 60)), .away)
+    func testNotificationsEndASpell() {
+        var t = DesktopTracker()
+        t.screenLockedNotice(at: 0)
+        _ = t.read(desk, at: 10)
+        t.screenUnlockedNotice()
+        XCTAssertEqual(t.read(desk, at: 11), .active)
+        t.sessionNotice(active: false, at: 20)
+        XCTAssertEqual(t.read(desk, at: 21), .away, "a lagging 'on console' doesn't undo the switch")
+        t.sessionNotice(active: true, at: 30)
+        XCTAssertEqual(t.read(desk, at: 31), .active)
+    }
+
+    /// The person confirms from the menu; but a positive sign of the lock screen still wins.
+    func testConfirmingEndsASpellButNotTheLockScreen() {
+        var t = DesktopTracker()
+        t.screenLockedNotice(at: 0)
+        guard case .unknown = t.read(desk, at: 10) else { return XCTFail() }
+        t.confirmDesktop()
+        XCTAssertEqual(t.read(desk, at: 11), .active)
+        t.confirmDesktop()
+        XCTAssertEqual(t.read(lockKey, at: 12), .screenLocked)
     }
 
     // MARK: Prompt window
@@ -61,7 +94,6 @@ final class DesktopAndPickTests: XCTestCase {
     private let small = CGRect(x: 1920, y: 0, width: 640, height: 480)
     private let dialog = CGRect(x: 250, y: 250, width: 450, height: 350)
 
-    /// QA L2, reproduction 2: adding a small second display no longer disqualifies a dialog on the main one.
     func testPlausibilityUsesTheDialogsOwnDisplay() {
         XCTAssertTrue(PromptProcess.isPlausibleWindow(dialog, screens: [main]))
         XCTAssertTrue(PromptProcess.isPlausibleWindow(dialog, screens: [main, small]))
@@ -72,48 +104,59 @@ final class DesktopAndPickTests: XCTestCase {
         XCTAssertTrue(PromptProcess.isPlausibleWindow(CGRect(x: 898, y: 298, width: 260, height: 317), screens: [main]))
     }
 
-    private func w(_ n: Int, _ pid: Int32, _ r: CGRect, prompt: Bool, alpha: Double = 1) -> WindowInfo {
-        WindowInfo(number: n, pid: pid, bounds: r, alpha: alpha, isPromptProcess: prompt)
+    private func w(_ n: Int, _ pid: Int32, _ r: CGRect, prompt: Bool, alpha: Double = 1, before: Bool = false) -> WindowInfo {
+        WindowInfo(number: n, pid: pid, bounds: r, alpha: alpha, isPromptProcess: prompt, existedBefore: before)
     }
 
-    /// QA L3, reproduction: two qualifying windows. Neither gets clicks or keys.
     func testTwoPromptWindowsAreAmbiguous() {
         let pick = PromptPick.choose([w(1, 50, dialog, prompt: true), w(2, 50, dialog.offsetBy(dx: 600, dy: 0), prompt: true)],
                                      screens: [main])
         XCTAssertEqual(pick, .ambiguous(count: 2))
-        XCTAssertEqual(pick.routing(frontmostPID: 50, secureInputPID: 50, validUntil: 9).isEmpty, true)
+        XCTAssertTrue(pick.routing(validUntil: 9).isEmpty)
     }
 
-    func testOneWindowGetsClicksAndTheKeyboardOnlyWhenItsProcessHasFocus() {
+    /// QA round 2, `testPreexistingWindowAndFocusMismatch`: a system authentication window that was
+    /// already on screen isn't this prompt.
+    func testAWindowFromBeforeThePromptDoesntCount() {
+        XCTAssertEqual(PromptPick.choose([w(82, 7, dialog, prompt: true, before: true)], screens: [main]), .none)
+        let pick = PromptPick.choose([w(82, 7, dialog, prompt: true, before: true), w(83, 7, dialog, prompt: true)], screens: [main])
+        guard case .found(let p, nil) = pick else { return XCTFail("\(pick)") }
+        XCTAssertEqual(p.number, 83)
+    }
+
+    func testOneWindowGivesAClickRoute() {
         let pick = PromptPick.choose([w(1, 7, CGRect(x: 0, y: 0, width: 1920, height: 25), prompt: false), w(2, 50, dialog, prompt: true)],
                                      screens: [main])
-        guard case .found(let p, nil) = pick else { return XCTFail("\(pick)") }
-        XCTAssertEqual(p.bounds, dialog)
-        XCTAssertEqual(pick.routing(frontmostPID: 50, secureInputPID: nil, validUntil: 9),
-                       PromptRouting(keyboardToPrompt: true, window: dialog, validUntil: 9))
-        XCTAssertEqual(pick.routing(frontmostPID: 99, secureInputPID: 50, validUntil: 9).keyboardToPrompt, true, "secure input")
-        XCTAssertEqual(pick.routing(frontmostPID: 99, secureInputPID: nil, validUntil: 9).keyboardToPrompt, false)
+        XCTAssertEqual(pick.routing(validUntil: 9), PromptRouting(window: dialog, pid: 50, validUntil: 9))
     }
 
-    func testAWindowInFrontOfThePromptStopsClicksButNotTyping() {
+    func testAWindowInFrontOfThePromptStopsClicks() {
         let cover = w(1, 99, dialog.insetBy(dx: 100, dy: 100), prompt: false)
         let pick = PromptPick.choose([cover, w(2, 50, dialog, prompt: true)], screens: [main])
         XCTAssertEqual(pick, .found(w(2, 50, dialog, prompt: true), occludedBy: cover))
-        let r = pick.routing(frontmostPID: 50, secureInputPID: nil, validUntil: 9)
-        XCTAssertNil(r.window)
-        XCTAssertTrue(r.keyboardToPrompt)
-        // Behind it, invisible, or the prompt's own: no effect.
+        XCTAssertNil(pick.routing(validUntil: 9).window)
         for harmless in [w(3, 99, dialog, prompt: false, alpha: 0), w(4, 50, dialog.insetBy(dx: 10, dy: 10), prompt: false)] {
             guard case .found(_, nil) = PromptPick.choose([harmless, w(2, 50, dialog, prompt: true)], screens: [main]) else {
                 return XCTFail("\(harmless)")
             }
         }
-        guard case .found(_, nil) = PromptPick.choose([w(2, 50, dialog, prompt: true), cover], screens: [main]) else { return XCTFail() }
     }
 
     func testFullScreenAndTinyPromptProcessWindowsAreIgnored() {
         let pick = PromptPick.choose([w(1, 50, main, prompt: true), w(2, 50, CGRect(x: 0, y: 0, width: 10, height: 10), prompt: true)],
                                      screens: [main])
         XCTAssertEqual(pick, .none)
+    }
+
+    /// At the moment of a click: the topmost visible window under the point must be the prompt's.
+    func testTheWindowUnderTheClickDecides() {
+        let windows = [w(1, 99, CGRect(x: 600, y: 300, width: 50, height: 50), prompt: false),
+                       w(2, 99, dialog, prompt: false, alpha: 0),
+                       w(3, 50, dialog, prompt: true),
+                       w(4, 12, main, prompt: false)]
+        XCTAssertTrue(PromptPick.ownerIsPrompt(at: CGPoint(x: 300, y: 300), in: windows, promptPID: 50), "invisible window ignored")
+        XCTAssertFalse(PromptPick.ownerIsPrompt(at: CGPoint(x: 620, y: 320), in: windows, promptPID: 50), "covered there")
+        XCTAssertFalse(PromptPick.ownerIsPrompt(at: CGPoint(x: 1500, y: 900), in: windows, promptPID: 50), "outside the prompt")
+        XCTAssertFalse(PromptPick.ownerIsPrompt(at: CGPoint(x: 300, y: 300), in: [], promptPID: 50), "gone")
     }
 }

@@ -18,13 +18,15 @@ final class SystemState: SystemStateReading {
         return .on(owner: name, isPrompt: path.map(PromptProcess.isAuthenticationUI(executablePath:)) ?? false)
     }
 
-    /// The session dictionary. `kCGSessionOnConsoleKey` and `kCGSessionLoginDoneKey` are documented
-    /// (CGSession.h); `CGSSessionScreenIsLocked` isn't. Anything unreadable is nil, never a guess (QA L1).
-    func session() -> SessionReading {
-        guard let d = CGSessionCopyCurrentDictionary() as? [String: Any] else { return SessionReading() }
-        return SessionReading(onConsole: (d[kCGSessionOnConsoleKey] as? NSNumber)?.boolValue,
-                              loginDone: (d[kCGSessionLoginDoneKey] as? NSNumber)?.boolValue,
-                              screenLockKey: (d["CGSSessionScreenIsLocked"] as? NSNumber)?.boolValue ?? false)
+    /// A fresh reading. `kCGSessionOnConsoleKey` is documented (CGSession.h); `CGSSessionScreenIsLocked`
+    /// isn't, and only its presence counts. `loginwindow` draws the lock screen; whether it is the
+    /// frontmost app then is read from `NSWorkspace` each time.
+    func reading() -> DesktopReading {
+        let d = CGSessionCopyCurrentDictionary() as? [String: Any]
+        let front = NSWorkspace.shared.frontmostApplication
+        return DesktopReading(onConsole: d.flatMap { ($0[kCGSessionOnConsoleKey] as? NSNumber)?.boolValue },
+                              screenLockKey: (d?["CGSSessionScreenIsLocked"] as? NSNumber)?.boolValue == true,
+                              loginWindowFront: front.map { $0.bundleIdentifier == "com.apple.loginwindow" })
     }
 
     /// The process holding secure input, from the session dictionary. Not a documented key:
@@ -33,25 +35,5 @@ final class SystemState: SystemStateReading {
         guard IsSecureEventInputEnabled() else { return nil }
         let d = CGSessionCopyCurrentDictionary() as? [String: Any]
         return (d?["kCGSSessionSecureInputPID"] as? NSNumber)?.int32Value
-    }
-}
-
-/// Asks macOS for its lock screen through `SACLockScreenImmediate` in the private login framework,
-/// the call behind the system's own Lock Screen command. It is private: looked up at run time, and if
-/// it is missing Latch says it couldn't hand over and stays locked. Nothing is believed until the
-/// session reads as locked.
-@MainActor
-final class SystemLockScreen: LockScreenLocking {
-    private typealias LockNow = @convention(c) () -> Int32
-
-    func lockScreen() -> Bool {
-        guard let handle = dlopen("/System/Library/PrivateFrameworks/login.framework/Versions/Current/login", RTLD_LAZY),
-              let symbol = dlsym(handle, "SACLockScreenImmediate") else {
-            NSLog("Latch: SACLockScreenImmediate isn't available on this macOS")
-            return false
-        }
-        let status = unsafeBitCast(symbol, to: LockNow.self)()
-        NSLog("Latch: SACLockScreenImmediate returned %d", status)
-        return true
     }
 }

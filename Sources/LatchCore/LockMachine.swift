@@ -18,20 +18,18 @@ public enum LockPhase: Equatable, Sendable {
 
 /// Why a lock ended.
 public enum UnlockReason: Equatable, Sendable {
-    /// Touch ID or the login password, confirmed by LocalAuthentication.
+    /// macOS confirmed the device owner (Touch ID, Apple Watch or the password).
     case authenticated
     /// Accessibility access was withdrawn while locked: Latch can no longer drop input.
     case accessLost
-    /// The event tap stopped and could not be started again.
+    /// The event tap stopped, or no longer listens for keys and the mouse, and couldn't be restored.
     case tapLost
     /// Latch is quitting (logout, restart, `kill`, Quit).
     case quitting
     /// Debug builds only: the `--lock-for` time ran out.
     case debugDeadline
-    /// Prompts kept failing to show or be usable, so Latch locked the Mac with macOS's own lock screen
-    /// and let go once that was confirmed up (QA L2). The person unlocks macOS, not Latch.
-    case handedToLockScreen
-    /// Latch's check that its tap really drops keys and the mouse failed when locking (QA L4).
+    /// When locking, the tap didn't report listening for keys and the mouse. Nothing was ever said to
+    /// be locked.
     case notCovered
 }
 
@@ -44,7 +42,7 @@ public enum LockBlocker: Equatable, Sendable {
     case cannotAuthenticate(String)
     /// Another app has secure keyboard entry on, so its keystrokes would bypass the lock.
     case secureInput(owner: String?)
-    /// Latch can't confirm that this session's desktop is the one on screen (QA L1).
+    /// Latch can't confirm that this session's desktop is the one on screen.
     case desktopNotConfirmed(String)
 }
 
@@ -67,14 +65,9 @@ public enum LockEvent: Equatable, Sendable {
     /// "Unlock…" in the menu (only software can reach the menu while locked).
     case unlockChosen
     case authFinished(attempt: Int, AuthOutcome)
-    /// `wasUsable`: the prompt was found on screen at some point (a window or the keyboard).
-    case promptTimedOut(attempt: Int, wasUsable: Bool)
+    case promptTimedOut(attempt: Int)
     /// Sleep, a user switch or the macOS lock screen: the prompt goes, the lock stays.
     case interrupted
-    /// The macOS lock screen is confirmed up after a hand-over.
-    case lockScreenConfirmed
-    /// Asking macOS to lock the screen failed, or it wasn't confirmed in time.
-    case handOverFailed
     /// The lock can't continue for this reason; never `.authenticated`.
     case mustRelease(UnlockReason)
 }
@@ -90,11 +83,6 @@ public enum LockAction: Equatable, Sendable {
     case dismissPrompt(attempt: Int)
     /// The prompt ended without unlocking; stay locked.
     case promptEnded(AuthOutcome)
-    /// Prompts keep failing: take any prompt down and ask macOS to lock the screen. Stay locked until
-    /// `.lockScreenConfirmed`.
-    case handOver
-    /// The hand-over didn't happen; stay locked, and prompts may be tried again.
-    case handOverFailed
     /// Remove the tap, let the Mac sleep again.
     case release(UnlockReason)
 }
@@ -103,14 +91,6 @@ public struct LockMachine: Equatable, Sendable {
     public private(set) var phase: LockPhase = .unlocked
     /// Numbers the prompts, so an answer to an earlier one is recognised and ignored.
     public private(set) var attempts = 0
-    /// Prompts in a row that couldn't be shown or used (an error, or a timeout with the prompt never
-    /// found on screen). A cancel or a wrong password shows the prompt works, and resets it.
-    public private(set) var unusablePrompts = 0
-    /// Waiting for the macOS lock screen after a hand-over.
-    public private(set) var handingOver = false
-
-    /// After this many unusable prompts in a row, hand over to the macOS lock screen.
-    public static let unusablePromptLimit = 3
 
     public init() {}
 
@@ -122,13 +102,9 @@ public struct LockMachine: Equatable, Sendable {
         case (.unlocked, .lockRequested(let blockers)):
             guard blockers.isEmpty else { return .refuse(blockers) }
             phase = .locked
-            unusablePrompts = 0
-            handingOver = false
             return .engage
 
         case (.locked, .escapePressed), (.locked, .unlockChosen):
-            // No new prompt while macOS is being asked to lock the screen.
-            guard !handingOver else { return .none }
             attempts += 1
             phase = .authenticating(attempt: attempts)
             return .showPrompt(attempt: attempts)
@@ -139,58 +115,31 @@ public struct LockMachine: Equatable, Sendable {
             return .dismissPrompt(attempt: n)
 
         case (.authenticating(let n), .authFinished(let attempt, let outcome)) where attempt == n:
-            phase = .locked
-            switch outcome {
-            case .success:
+            if outcome == .success {
                 phase = .unlocked
                 return .release(.authenticated)
-            case .cancelled, .failed:
-                unusablePrompts = 0
-                return .promptEnded(outcome)
-            case .unavailable:
-                return countUnusable() ?? .promptEnded(outcome)
             }
-
-        case (.authenticating(let n), .promptTimedOut(let attempt, let usable)) where attempt == n:
             phase = .locked
-            if usable { unusablePrompts = 0; return .dismissPrompt(attempt: n) }
-            return countUnusable() ?? .dismissPrompt(attempt: n)
+            return .promptEnded(outcome)
+
+        case (.authenticating(let n), .promptTimedOut(let attempt)) where attempt == n:
+            phase = .locked
+            return .dismissPrompt(attempt: n)
 
         case (.authenticating(let n), .interrupted):
             phase = .locked
             return .dismissPrompt(attempt: n)
 
-        case (.locked, .lockScreenConfirmed) where handingOver:
-            handingOver = false
-            phase = .unlocked
-            return .release(.handedToLockScreen)
-
-        case (.locked, .handOverFailed) where handingOver:
-            handingOver = false
-            unusablePrompts = 0
-            return .handOverFailed
-
         case (.locked, .mustRelease(let reason)), (.authenticating, .mustRelease(let reason)):
-            // Only a prompt's own success may say "authenticated", and only a confirmed lock screen
-            // may say "handed over".
-            guard reason != .authenticated, reason != .handedToLockScreen else { return .none }
+            // Only a prompt's own success may say "authenticated".
+            guard reason != .authenticated else { return .none }
             phase = .unlocked
-            handingOver = false
             return .release(reason)
 
         default:
             // Includes every answer to a prompt that is no longer showing, success or not.
             return .none
         }
-    }
-
-    /// Counts one unusable prompt; at the limit, starts the hand-over.
-    private mutating func countUnusable() -> LockAction? {
-        unusablePrompts += 1
-        guard unusablePrompts >= Self.unusablePromptLimit else { return nil }
-        unusablePrompts = 0
-        handingOver = true
-        return .handOver
     }
 
     /// What the event tap should do with physical input in this phase.
@@ -207,64 +156,58 @@ public struct LockMachine: Equatable, Sendable {
 public enum LockTiming {
     /// A prompt left alone this long is taken down; the Mac stays locked.
     public static let promptTimeout: TimeInterval = 60
-    /// How often the app checks that the tap still works and access is still granted.
+    /// How often the app checks the tap, access, the desktop and secure input.
     public static let watchdogInterval: TimeInterval = 1
-    /// How often the prompt's windows and keyboard focus are looked up while it is showing.
+    /// How often the prompt's window is looked up while it is showing.
     public static let routingInterval: TimeInterval = 0.2
     /// How long the "Locked" message stays after the last touch.
     public static let noticeDuration: TimeInterval = 1.6
     /// How often the Mac is told the user is active while locked, so the screen saver stays away.
     public static let userActivityInterval: TimeInterval = 30
-    /// How long Latch waits for its own marked test events to reach its tap (QA L4).
-    public static let coverageProbeWait: TimeInterval = 0.3
-    /// How often the keyboard check is repeated while blocking.
-    public static let coverageInterval: TimeInterval = 5
-    /// How long Latch waits for the macOS lock screen after asking for it.
-    public static let handOverTimeout: TimeInterval = 10
+    /// A lock asked for inside an alert or an open menu is done only if that closes within this long
+    /// of the click or key press.
+    public static let deferredLockLimit: TimeInterval = 2
 }
 
-/// What a coverage check found: did Latch's marked test events reach its own tap and get dropped?
+/// Which input an event mask covers. Latch's tap asks for every event type; this reads back what the
+/// system reports the tap actually has (`CGGetEventTapList`), at creation and after every revival.
 public struct Coverage: Equatable, Sendable {
     public var keyboard: Bool
     public var mouse: Bool
     public init(keyboard: Bool, mouse: Bool) { self.keyboard = keyboard; self.mouse = mouse }
     public static let full = Coverage(keyboard: true, mouse: true)
     public var isFull: Bool { keyboard && mouse }
+
+    /// Key down, key up, modifier changes.
+    public static let keyboardTypes: [UInt32] = [10, 11, 12]
+    /// Every mouse button down, up and drag, moves, and the scroll wheel.
+    public static let mouseTypes: [UInt32] = [1, 2, 3, 4, 5, 6, 7, 22, 25, 26, 27]
+
+    public init(mask: UInt64) {
+        func has(_ types: [UInt32]) -> Bool { types.allSatisfy { mask & (UInt64(1) << UInt64($0)) != 0 } }
+        self.init(keyboard: has(Self.keyboardTypes), mouse: has(Self.mouseTypes))
+    }
 }
 
-/// What Latch can honestly say about the block right now (QA L1, L4). "Locked" only for `.on`.
+/// What Latch can honestly say about the block right now. "Locked" only for `.on`.
 public enum Protection: Equatable, Sendable {
     /// Unlocked.
     case off
-    /// The tap is installed and dropping input, but the check that it covers keys and the mouse hasn't
-    /// come back yet. Nothing says "Locked" yet.
-    case checking
-    /// Blocking, checked.
+    /// Blocking, and the tap reported enabled with keys and the mouse in its mask.
     case on
     /// Engaged, but passing everything because this desktop isn't the one on screen, or Latch can't
     /// tell that it is.
     case paused(DesktopState)
     /// Engaged, but typing reaches another app that turned secure input on; clicks still blocked.
     case typingLeaks(owner: String?)
-    /// Engaged, but a check while locked didn't see keys or the mouse reach the tap. The lock stays
-    /// (a key the tap doesn't see isn't blocked, but ending the lock would let anyone who can cause
-    /// a slow check unlock it); Latch says so, lets a click open the prompt, and checks again.
-    case unverified
-    /// Waiting for the macOS lock screen after prompts kept failing.
-    case handingOver
 
     public var isBlocking: Bool {
         switch self {
-        case .on, .checking, .typingLeaks, .unverified, .handingOver: return true
+        case .on, .typingLeaks: return true
         case .off, .paused: return false
         }
     }
 
-    /// A physical click asks for the prompt, because Esc may not reach Latch.
-    public var clickUnlocks: Bool {
-        switch self {
-        case .typingLeaks, .unverified: return true
-        default: return false
-        }
-    }
+    /// A physical click asks for the prompt, because Esc can't reach Latch.
+    public var clickUnlocks: Bool { if case .typingLeaks = self { return true } else { return false } }
 }

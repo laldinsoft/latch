@@ -14,12 +14,13 @@ protocol InputBlocking: AnyObject {
     /// Switches a tap that macOS disabled back on. False if it stays off.
     func revive() -> Bool
     /// `generation` is stamped on every signal the tap sends, so the controller can drop signals
-    /// captured before a session change (QA A1). `clickUnlocks`: a click asks for the prompt.
+    /// captured before a session change, a sleep, a lock or an unlock. `clickUnlocks`: a click asks
+    /// for the prompt.
     func apply(_ mode: TapMode, _ routing: PromptRouting, generation: Int, clickUnlocks: Bool)
-    /// Checks that the tap really sees and drops keys and the mouse; answers on the main actor.
-    func checkCoverage(_ done: @escaping @MainActor (Coverage) -> Void)
+    /// What the system's tap list reports for this tap; nil if it isn't there.
+    func inspect() -> TapReport?
     var onSignal: ((InputDecision.Signal, Int) -> Void)? { get set }
-    /// The tap let input through because the main thread was silent for this many seconds.
+    /// The tap let input through because the main thread was silent; seconds since its last beat.
     var onStallEnded: ((TimeInterval) -> Void)? { get set }
 }
 
@@ -35,9 +36,9 @@ protocol Authenticating: AnyObject {
 
 @MainActor
 protocol PromptLocating: AnyObject {
-    /// A new prompt is about to show.
+    /// A new prompt is about to show: windows already on screen now aren't it.
     func promptStarted()
-    /// Where the one prompt window is and whether it has the keyboard, right now.
+    /// Where the one prompt window is, right now.
     func routing(validUntil: UInt64) -> PromptRouting
     func pointerLocation() -> CGPoint?
     /// Puts the pointer inside the prompt, so it can be clicked.
@@ -51,7 +52,6 @@ protocol AwakeHolding: AnyObject {
     func release()
     /// Tells macOS the user is active, so the screen saver stays away; retries anything that failed.
     func nudge()
-    var isHolding: Bool { get }
 }
 
 @MainActor
@@ -64,31 +64,18 @@ protocol LockNoticing: AnyObject {
     func hide()
 }
 
-@MainActor
-protocol LockScreenLocking: AnyObject {
-    /// Asks macOS to show its lock screen now. False if Latch can't ask (the call is private and may
-    /// be missing). Success is only believed once the desktop reads as locked.
-    func lockScreen() -> Bool
-}
-
 enum SecureInputState: Equatable {
     case off
     /// `isPrompt`: the holder is the unlock prompt itself.
     case on(owner: String?, isPrompt: Bool)
 }
 
-/// The session dictionary at one moment; nil fields when unreadable.
-struct SessionReading: Equatable {
-    var onConsole: Bool?
-    var loginDone: Bool?
-    var screenLockKey: Bool?
-}
-
 @MainActor
 protocol SystemStateReading: AnyObject {
     var hasAccessibility: Bool { get }
     func secureInput() -> SecureInputState
-    func session() -> SessionReading
+    /// A fresh reading of the session and the frontmost app.
+    func reading() -> DesktopReading
 }
 
 /// Timers, replaceable in tests. Each returns a function that cancels it.
@@ -114,7 +101,6 @@ struct Scheduler {
 
 /// Clocks and the "is an alert or menu open" check, replaceable in tests.
 struct Environment {
-    var now: () -> Date = Date.init
     /// Seconds, counting sleep, never set back.
     var monotonic: () -> TimeInterval = { TimeInterval(clock_gettime_nsec_np(CLOCK_MONOTONIC)) / 1_000_000_000 }
     /// The tap's clock for routing validity (CLOCK_UPTIME_RAW, ns).
@@ -130,11 +116,11 @@ struct Environment {
 }
 
 /// Locks and unlocks. The phases come from `LockMachine`; this class carries out its actions and
-/// feeds it what happens: Esc, the prompt's answer, sleep, user switches, the macOS lock screen,
-/// and the watchdog's checks on the tap, coverage and Accessibility access.
+/// feeds it what happens: Esc, the prompt's answer, sleep, user switches, the macOS lock screen, and
+/// the watchdog's checks on the tap and Accessibility access.
 ///
-/// It says "Locked" only for what is true (QA L1, L4): `protection` is `.on` only once the tap has
-/// been seen to drop keys and the mouse on an active desktop.
+/// It says "Locked" only for what is true: `protection` is `.on` only while the tap is installed, was
+/// reported covering keys and the mouse, and this desktop is the one on screen.
 @MainActor
 final class LockController {
     private(set) var machine = LockMachine()
@@ -144,41 +130,26 @@ final class LockController {
     private let awake: AwakeHolding
     private let notice: LockNoticing
     private let system: SystemStateReading
-    private let lockScreen: LockScreenLocking
     private let scheduler: Scheduler
     private let env: Environment
 
-    private(set) var desktop: DesktopState = .active
+    private(set) var tracker = DesktopTracker()
     private(set) var protection: Protection = .off
-    /// Bumped whenever the desktop changes or a lock starts or ends; signals from earlier generations
-    /// are dropped.
+    /// Bumped by every desktop change, sleep, lock and unlock. Signals and waiting lock requests from
+    /// an earlier generation are dropped.
     private(set) var generation = 0
-    private var screenNotice: ScreenNotice?
-    private var sessionNotice: SessionNotice?
-    private var screenLockKeySeen = false
+    /// One lock asked for inside an alert or menu: when it was asked for, and in which generation.
+    private var pendingLock: (at: TimeInterval, generation: Int)?
 
     private(set) var routing = PromptRouting.none
     private var promptWindow: CGRect?
-    /// The current prompt was found on screen at least once (a window or the keyboard).
-    private var promptSeen = false
     private var promptDeadline: TimeInterval = 0
-    private var coverageToken = 0
-    /// The coverage that failed, for the alert after a `.notCovered` release.
+    /// What the tap list reported when a lock was refused as `.notCovered`, for the alert.
     private(set) var lastCoverage = Coverage.full
-    /// When the last prompt ended (monotonic): its own secure input can linger a moment, so no
-    /// coverage check runs just after it.
-    private var promptEndedAt: TimeInterval = -.infinity
-    static let quietAfterPrompt: TimeInterval = 1.5
-    /// A lock asked for inside an alert or menu, waiting for it to close (monotonic time of the ask).
-    private var deferredLockAt: TimeInterval?
-    /// A lock still waiting this long after it was asked for is dropped, not done.
-    static let deferredLockLimit: TimeInterval = 2
     private var cancelWatchdog: (() -> Void)?
     private var cancelActivity: (() -> Void)?
-    private var cancelCoverage: (() -> Void)?
     private var cancelRouting: (() -> Void)?
     private var cancelPromptTimeout: (() -> Void)?
-    private var cancelHandOver: (() -> Void)?
 
     var onPhaseChange: ((LockPhase) -> Void)?
     var onProtectionChange: ((Protection) -> Void)?
@@ -186,17 +157,16 @@ final class LockController {
     var onReleased: ((UnlockReason) -> Void)?
 
     init(input: InputBlocking, auth: Authenticating, locator: PromptLocating, awake: AwakeHolding,
-         notice: LockNoticing, system: SystemStateReading, lockScreen: LockScreenLocking,
-         scheduler: Scheduler = .live, environment: Environment = Environment()) {
+         notice: LockNoticing, system: SystemStateReading, scheduler: Scheduler = .live, environment: Environment = Environment()) {
         self.input = input; self.auth = auth; self.locator = locator; self.awake = awake
-        self.notice = notice; self.system = system; self.lockScreen = lockScreen
-        self.scheduler = scheduler; self.env = environment
+        self.notice = notice; self.system = system; self.scheduler = scheduler; self.env = environment
         self.input.onSignal = { [weak self] signal, generation in self?.received(signal, generation: generation) }
         self.input.onStallEnded = { [weak self] seconds in self?.stallEnded(seconds) }
     }
 
     var phase: LockPhase { machine.phase }
     var isEngaged: Bool { machine.isEngaged }
+    var desktop: DesktopState { tracker.state }
 
     /// The mode the tap is in now: the machine's, but only on an active desktop.
     var effectiveTapMode: TapMode { desktop.isActive ? machine.tapMode : .passAll }
@@ -220,26 +190,47 @@ final class LockController {
         return blockers
     }
 
-    /// The shortcut or the menu. Never from inside an alert or an open menu (QA L5): then it waits
-    /// until that has closed, and checks everything again.
-    func lock() {
-        guard !machine.isEngaged else { return }
-        if env.isBusy() {
-            // One waiting request at most; it is done only if the alert or menu closes soon after.
-            guard deferredLockAt == nil else { return }
-            NSLog("Latch: lock requested inside an alert or menu; waiting until it closes")
-            deferredLockAt = env.monotonic()
-            env.whenIdle { [weak self] in
-                guard let self, let at = self.deferredLockAt else { return }
-                self.deferredLockAt = nil
-                guard self.env.monotonic() - at <= Self.deferredLockLimit else {
-                    NSLog("Latch: a lock asked for inside an alert or menu waited too long; dropped")
-                    return
-                }
-                self.lock()
+    /// The shortcut or the menu. `requestedAt` is the moment of the click or key press.
+    ///
+    /// Never locks from inside an alert or an open menu: the one request waits until that closes, and
+    /// is done only if that happens within 2 s of the press and nothing has changed meanwhile (no
+    /// sleep, session change, lock or unlock).
+    ///
+    /// While engaged but unable to tell whether the desktop is back, asking to lock says it is.
+    func lock(requestedAt: TimeInterval? = nil) {
+        let at = requestedAt ?? env.monotonic()
+        if machine.isEngaged {
+            if case .paused(.unknown) = protection {
+                tracker.confirmDesktop()
+                refreshDesktop()
             }
             return
         }
+        if env.isBusy() {
+            guard pendingLock == nil else { return }
+            NSLog("Latch: lock requested inside an alert or menu; waiting until it closes")
+            pendingLock = (at, generation)
+            env.whenIdle { [weak self] in self?.retryPendingLock() }
+            return
+        }
+        pendingLock = nil
+        perform(machine.handle(.lockRequested(blockers: preflight())))
+    }
+
+    private func retryPendingLock() {
+        guard let pending = pendingLock else { return }
+        guard pending.generation == generation, env.monotonic() - pending.at <= LockTiming.deferredLockLimit,
+              !machine.isEngaged else {
+            NSLog("Latch: a lock asked for inside an alert or menu is out of date; dropped")
+            pendingLock = nil
+            return
+        }
+        if env.isBusy() {
+            // Still busy: the same request, with its original time, waits again.
+            env.whenIdle { [weak self] in self?.retryPendingLock() }
+            return
+        }
+        pendingLock = nil
         perform(machine.handle(.lockRequested(blockers: preflight())))
     }
 
@@ -254,9 +245,9 @@ final class LockController {
     func debugDeadline() { perform(machine.handle(.mustRelease(.debugDeadline))) }
 
     private func received(_ signal: InputDecision.Signal, generation captured: Int) {
-        // A signal from before a session change, a lock or an unlock means nothing now.
+        // A signal from before a sleep, a session change, a lock or an unlock means nothing now.
         guard captured == generation else {
-            NSLog("Latch: dropped a %@ from an earlier session state", String(describing: signal))
+            NSLog("Latch: dropped a %@ from an earlier state", String(describing: signal))
             return
         }
         refreshDesktop()
@@ -265,65 +256,83 @@ final class LockController {
         case .escape:
             perform(machine.handle(.escapePressed))
         case .touched:
-            if machine.phase == .locked, protection == .on { notice.show(Strings.lockedNotice) }
+            if machine.phase == .locked { showIfBlocking(Strings.lockedNotice) }
         }
     }
 
     private func stallEnded(_ seconds: TimeInterval) {
         guard machine.isEngaged else { return }
-        NSLog("Latch: the main thread didn't answer for %.1f s; the tap let input through meanwhile", seconds)
+        NSLog("Latch: the main thread didn't answer for %.1f s; the tap let input through for part of it", seconds)
         notice.show(Strings.stalledNotice(seconds: Int(seconds.rounded())))
+    }
+
+    /// "Locked" is said only when it is true at this moment (QA round 2, item 8).
+    private var blockingConfirmed: Bool {
+        machine.phase == .locked && desktop.isActive && protection == .on && input.isWorking
+    }
+
+    private func showIfBlocking(_ text: String) {
+        if blockingConfirmed { notice.show(text) }
     }
 
     // MARK: What the system tells us
 
-    func systemWillSleep() { perform(machine.handle(.interrupted)) }
+    func systemWillSleep() {
+        // An Esc or a lock request from before the sleep is stale after it (QA A1, round 2).
+        generation += 1
+        pendingLock = nil
+        perform(machine.handle(.interrupted))
+        applyMode()
+    }
 
     /// From `NSWorkspace.sessionDidResignActive` / `…DidBecomeActive`.
     func session(active: Bool) {
-        sessionNotice = SessionNotice(active: active, at: env.monotonic())
+        tracker.sessionNotice(active: active, at: env.monotonic())
         refreshDesktop()
     }
 
     /// From the distributed notifications `com.apple.screenIsLocked` / `…Unlocked`.
     func screen(locked: Bool) {
-        screenNotice = locked ? .locked(env.monotonic()) : .unlocked(env.monotonic())
+        if locked { tracker.screenLockedNotice(at: env.monotonic()) } else { tracker.screenUnlockedNotice() }
         refreshDesktop()
     }
 
-    /// Reads the desktop's state and acts on any change.
+    /// Reads the desktop afresh and acts on any change.
     func refreshDesktop() {
-        let s = system.session()
-        if s.screenLockKey == true { screenLockKeySeen = true }
-        let new = Desktop.state(DesktopEvidence(onConsole: s.onConsole, loginDone: s.loginDone, screenLockKey: s.screenLockKey,
-                                                screenLockKeySeen: screenLockKeySeen, screenNotice: screenNotice,
-                                                sessionNotice: sessionNotice, now: env.monotonic()))
-        guard new != desktop else { return }
-        let wasActive = desktop.isActive
-        desktop = new
+        let before = desktop
+        let now = tracker.read(system.reading(), at: env.monotonic())
+        guard now != before else { return }
         generation += 1
-        NSLog("Latch: desktop %@", String(describing: new))
+        NSLog("Latch: desktop %@", String(describing: now))
         guard machine.isEngaged else { return }
-        if !new.isActive {
-            if machine.handingOver, new == .screenLocked {
-                perform(machine.handle(.lockScreenConfirmed))
-                return
-            }
+        if !now.isActive {
             perform(machine.handle(.interrupted))
             awake.release()
             notice.hide()
             notice.clearWarning()
-            // Not blocking, so never "Locked" or "handing over", whatever else is going on.
-            setProtection(.paused(new))
+            setProtection(.paused(now))
+            // On the lock screen or another user's screen, nobody here can read it. When Latch can't
+            // tell, the message stays until it can (QA L1, round 2).
+            if case .unknown = now { notice.showWarning(Strings.pausedUnknownNotice) }
             applyMode()
-        } else if !wasActive {
-            // Back on an active desktop: block again, and say so only once it's checked.
-            awake.hold()
-            setProtection(machine.handingOver ? .handingOver : .checking)
-            applyMode()
-            // Just after a prompt, the next coverage tick checks instead.
-            if canCheckCoverageNow { verifyCoverage() }
+        } else {
+            // Back on an active desktop: block again.
+            notice.clearWarning()
+            resumeBlocking(announce: false)
         }
+    }
+
+    /// Blocks again after a pause or a revival, if the tap is reported whole; otherwise ends the lock.
+    private func resumeBlocking(announce: Bool) {
+        guard let report = input.inspect(), report.enabled, report.coverage.isFull else {
+            NSLog("Latch: the tap isn't reported whole (%@); letting go", String(describing: input.inspect()))
+            perform(machine.handle(.mustRelease(.tapLost)))
+            return
+        }
+        awake.hold()
+        setProtection(.on)
+        applyMode()
+        if announce { showIfBlocking(Strings.lockedNotice) }
     }
 
     /// Once a second while engaged.
@@ -338,16 +347,15 @@ final class LockController {
                 perform(machine.handle(.mustRelease(.tapLost)))
                 return
             }
-            NSLog("Latch: the tap was off and is back on; checking it again")
-            if desktop.isActive, !machine.handingOver {
-                setProtection(.checking)
-                applyMode()
-                // During a prompt (or just after) the next quiet coverage tick checks instead.
-                if canCheckCoverageNow { verifyCoverage() }
+            // A revived tap is read back before anything is said about it.
+            NSLog("Latch: the tap was off and is back on")
+            guard let report = input.inspect(), report.enabled, report.coverage.isFull else {
+                perform(machine.handle(.mustRelease(.tapLost)))
+                return
             }
         }
         refreshDesktop()
-        guard machine.isEngaged, desktop.isActive, machine.phase == .locked, !machine.handingOver else { return }
+        guard machine.isEngaged, desktop.isActive, machine.phase == .locked else { return }
         // Keystrokes into another app's secure field bypass every tap (TN2150): say so on screen,
         // and let a click ask for the prompt, since Esc can't reach Latch then.
         switch system.secureInput() {
@@ -361,31 +369,16 @@ final class LockController {
         case .off, .on(_, true):
             if case .typingLeaks = protection {
                 notice.clearWarning()
-                setProtection(.checking)
+                setProtection(.on)
                 applyMode()
-                if canCheckCoverageNow { verifyCoverage() }
             }
         }
-    }
-
-    /// Coverage checks run only while locked with no prompt up, and not just after one: the prompt's
-    /// own secure input hides the probe's keys.
-    private var canCheckCoverageNow: Bool {
-        machine.phase == .locked && desktop.isActive && !machine.handingOver
-            && env.monotonic() - promptEndedAt >= Self.quietAfterPrompt
-    }
-
-    /// Every few seconds while blocking: are keys and the mouse still reaching the tap?
-    private func coverageTick() {
-        guard canCheckCoverageNow, [.on, .unverified, .checking].contains(protection) else { return }
-        verifyCoverage()
     }
 
     /// A few times a second while the prompt is up.
     func routingTick() {
         guard machine.isPrompting, desktop.isActive else { return }
         routing = locator.routing(validUntil: env.uptime() + PromptRouting.lifetime)
-        if !routing.isEmpty { promptSeen = true }
         // Follow the prompt: when it appears or moves, put the pointer on it if it isn't already.
         if let window = routing.window, window != promptWindow {
             promptWindow = window
@@ -394,14 +387,12 @@ final class LockController {
         applyMode()
     }
 
-    func promptTimedOut(attempt: Int) {
-        perform(machine.handle(.promptTimedOut(attempt: attempt, wasUsable: promptSeen)))
-    }
+    func promptTimedOut(attempt: Int) { perform(machine.handle(.promptTimedOut(attempt: attempt))) }
 
     private func authFinished(attempt: Int, _ outcome: AuthOutcome) {
         guard case .authenticating(let n) = machine.phase, n == attempt else { return }
-        // A success counts only for a prompt still within its time, on the desktop it was asked on
-        // (QA A1). Read the desktop now, not at the next poll.
+        // A success counts only for a prompt still within its time, on the desktop it was asked on.
+        // Read the desktop now, not at the next poll.
         refreshDesktop()
         guard case .authenticating(let still) = machine.phase, still == attempt else { return }
         if env.monotonic() > promptDeadline {
@@ -434,25 +425,13 @@ final class LockController {
             endPrompt()
             applyMode()
             switch outcome {
-            case .cancelled, .success: notice.show(Strings.lockedNotice)
-            case .failed: notice.show(Strings.stillLockedNotice)
-            case .unavailable: notice.show(Strings.promptUnavailableNotice)
+            case .cancelled, .success: showIfBlocking(Strings.lockedNotice)
+            case .failed: showIfBlocking(Strings.stillLockedNotice)
+            case .unavailable:
+                // Stays locked and says so; the power button is the way out if it never comes back.
+                if desktop.isActive { notice.show(Strings.promptUnavailableNotice) }
             }
             reshowWarning()
-        case .handOver:
-            handOver()
-        case .handOverFailed:
-            cancelHandOver?(); cancelHandOver = nil
-            if desktop.isActive {
-                // Blocking again as before, said only once checked.
-                setProtection(.checking)
-                applyMode()
-                notice.show(Strings.handOverFailedNotice)
-                if canCheckCoverageNow { verifyCoverage() }
-            } else {
-                setProtection(.paused(desktop))
-                applyMode()
-            }
         case .release(let reason):
             release(reason)
         }
@@ -466,7 +445,15 @@ final class LockController {
             return
         }
         generation += 1
-        setProtection(.checking)
+        pendingLock = nil
+        // Read the tap back from the system before saying anything (QA L4, round 2).
+        guard let report = input.inspect(), report.enabled, report.coverage.isFull else {
+            lastCoverage = input.inspect()?.coverage ?? Coverage(keyboard: false, mouse: false)
+            NSLog("Latch: the tap isn't reported whole at lock time (%@)", String(describing: input.inspect()))
+            perform(machine.handle(.mustRelease(.notCovered)))
+            return
+        }
+        setProtection(.on)
         applyMode()
         if !awake.hold() { NSLog("Latch: couldn't hold every keep-awake assertion; retrying every 30 s") }
         cancelWatchdog = scheduler.repeating(LockTiming.watchdogInterval) { [weak self] in self?.watchdogTick() }
@@ -474,55 +461,12 @@ final class LockController {
             guard let self, self.desktop.isActive else { return }
             self.awake.nudge()
         }
-        // Checked again every few seconds for as long as the lock lasts (each tick decides whether
-        // it can check now).
-        cancelCoverage = scheduler.repeating(LockTiming.coverageInterval) { [weak self] in self?.coverageTick() }
-        // Nothing says "Locked" until the tap is seen to drop keys and the mouse.
-        verifyCoverage(atLock: true)
-    }
-
-    /// Checks coverage, and says "Locked" only when it's seen.
-    /// - At lock time, a failure ends the lock at once (`.notCovered`): it was never announced.
-    /// - Later, a failure never ends it (review round 2): a slow check, or the prompt's lingering
-    ///   secure input, would otherwise be a way to unlock without authenticating. The lock stays, says
-    ///   it can't confirm the keyboard, lets a click open the prompt, and is checked again.
-    private func verifyCoverage(atLock: Bool = false) {
-        coverageToken += 1
-        let token = coverageToken
-        let generationAtStart = generation
-        input.checkCoverage { [weak self] coverage in
-            guard let self, token == self.coverageToken, generationAtStart == self.generation,
-                  self.machine.isEngaged, self.desktop.isActive else { return }
-            if coverage.isFull {
-                if self.protection == .unverified { self.notice.clearWarning() }
-                if self.protection == .checking || self.protection == .unverified { self.setProtection(.on) }
-                if atLock { self.notice.show(Strings.lockedNotice) }
-                self.applyMode()
-                return
-            }
-            NSLog("Latch: coverage check failed (keyboard %@, mouse %@)", "\(coverage.keyboard)", "\(coverage.mouse)")
-            if atLock {
-                self.lastCoverage = coverage
-                self.perform(self.machine.handle(.mustRelease(.notCovered)))
-                return
-            }
-            guard self.machine.phase == .locked, !self.machine.handingOver else { return }
-            if !coverage.keyboard, case .on(let owner, false) = self.system.secureInput() {
-                // Explained: another app's secure input. Stay locked, say so, let a click unlock.
-                self.setProtection(.typingLeaks(owner: owner))
-                self.notice.showWarning(Strings.typingLeaksNotice(owner))
-            } else if self.protection != .unverified {
-                self.setProtection(.unverified)
-                self.notice.showWarning(Strings.unverifiedNotice)
-            }
-            self.applyMode()
-        }
+        showIfBlocking(Strings.lockedNotice)
     }
 
     private func showPrompt(_ attempt: Int) {
         routing = .none
         promptWindow = nil
-        promptSeen = false
         promptDeadline = env.monotonic() + LockTiming.promptTimeout
         locator.promptStarted()
         notice.hide()
@@ -534,41 +478,19 @@ final class LockController {
     }
 
     private func endPrompt() {
-        if machine.isEngaged { promptEndedAt = env.monotonic() }
         cancelRouting?(); cancelRouting = nil
         cancelPromptTimeout?(); cancelPromptTimeout = nil
         routing = .none
         promptWindow = nil
     }
 
-    /// Prompts keep failing to show or be usable (QA L2). Ask macOS for its lock screen; let go only
-    /// once the desktop reads as locked, which `refreshDesktop` reports as `.lockScreenConfirmed`.
-    private func handOver() {
-        endPrompt()
-        auth.cancel()
-        setProtection(.handingOver)
-        applyMode()
-        notice.show(Strings.handingOverNotice)
-        NSLog("Latch: prompts failed %d times in a row; asking macOS to lock the screen", LockMachine.unusablePromptLimit)
-        guard lockScreen.lockScreen() else {
-            NSLog("Latch: couldn't ask macOS to lock the screen")
-            perform(machine.handle(.handOverFailed))
-            return
-        }
-        cancelHandOver = scheduler.once(LockTiming.handOverTimeout) { [weak self] in
-            guard let self, self.machine.handingOver else { return }
-            NSLog("Latch: the macOS lock screen wasn't confirmed in time")
-            self.perform(self.machine.handle(.handOverFailed))
-        }
-        refreshDesktop()
-    }
-
     private func release(_ reason: UnlockReason) {
         endPrompt()
         auth.cancel()
-        for cancel in [cancelWatchdog, cancelActivity, cancelCoverage, cancelHandOver] { cancel?() }
-        cancelWatchdog = nil; cancelActivity = nil; cancelCoverage = nil; cancelHandOver = nil
+        cancelWatchdog?(); cancelWatchdog = nil
+        cancelActivity?(); cancelActivity = nil
         generation += 1
+        pendingLock = nil
         input.apply(.passAll, .none, generation: generation, clickUnlocks: false)
         input.stop()
         awake.release()
@@ -582,7 +504,7 @@ final class LockController {
     private func reshowWarning() {
         switch protection {
         case .typingLeaks(let owner): notice.showWarning(Strings.typingLeaksNotice(owner))
-        case .unverified: notice.showWarning(Strings.unverifiedNotice)
+        case .paused(.unknown): notice.showWarning(Strings.pausedUnknownNotice)
         default: break
         }
     }

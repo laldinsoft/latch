@@ -9,14 +9,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let input = InputGuard()
     private let instance = InstanceLock()
     private lazy var lock = LockController(input: input, auth: LocalAuthPrompt(), locator: SystemPromptLocator(),
-                                           awake: PowerAssertion(), notice: LockedNotice(), system: SystemState(),
-                                           lockScreen: SystemLockScreen())
+                                           awake: PowerAssertion(), notice: LockedNotice(), system: SystemState())
     private let updateSettings = UpdateSettings()
     private lazy var updater = Updater.live(settings: updateSettings, phase: { [unowned self] in lock.phase })
     private var menu: MenuBarController?
     private var signalSources: [DispatchSourceSignal] = []
     private var shortcutAvailable = true
     private var debugTimer: DispatchSourceTimer?
+    private var hardExitTimer: DispatchSourceTimer?
 
     static var isDebugBuild: Bool {
         #if DEBUG
@@ -32,16 +32,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         if CommandLine.arguments.contains("--probe") { probe(); return }
 
-        // One Latch at a time (QA D1): a second copy quits before it does anything.
-        guard instance.acquire() else {
-            NSLog("Latch: another copy of Latch is already running; this one quits")
-            exit(0)
-        }
-
-        // Debug builds: arm --lock-for before anything else can run, alerts included (QA D1).
+        // Debug builds: arm --lock-for before anything else can run, alerts included, its hard exit
+        // first and on its own (QA D1).
         #if DEBUG
         let debugLock = armDebugDeadlineIfAsked()
         #endif
+
+        // One Latch at a time: a second copy quits before it does anything.
+        switch instance.acquire() {
+        case .acquired: break
+        case .heldElsewhere:
+            NSLog("Latch: another copy of Latch is already running; this one quits")
+            exit(0)
+        case .failed(let error):
+            // Can't tell; run rather than never run, and say so.
+            NSLog("Latch: couldn't take the single-copy lock (errno %d); running anyway", error)
+        }
 
         // A logout, `kill` or Ctrl-C lets go of the input, from a background queue so a busy main
         // thread can't hold it up. (A crash or SIGKILL takes the tap and the power assertions with
@@ -72,10 +78,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         lock.onReleased = { [weak self] reason in self?.released(reason) }
 
         let menu = MenuBarController(shortcut: shortcut, isDebugBuild: Self.isDebugBuild)
-        menu.onLock = { [unowned self] in
-            // Let the menu finish closing first; `lock` also waits for any menu or alert.
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { self.lock.lock() }
-        }
+        // A lock asked for while the menu is still closing waits for it (and expires 2 s after the click).
+        menu.onLock = { [unowned self] in lock.lock(requestedAt: Self.now()) }
         menu.onUnlock = { [unowned self] in lock.unlockChosen() }
         menu.onAccess = { InputGuard.requestAccess() }
         menu.onToggleLogin = { [unowned self] in toggleLogin() }
@@ -92,7 +96,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         menu.onOpenMenu = { [unowned self] in refreshMenu() }
         self.menu = menu
 
-        shortcuts.onPress = { [unowned self] in lock.lock() }
+        shortcuts.onPress = { [unowned self] in lock.lock(requestedAt: Self.now()) }
         do {
             try shortcuts.install()
             try shortcuts.register(shortcut)
@@ -117,6 +121,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         #endif
     }
+
+    /// The monotonic clock the controller uses, in seconds.
+    private static func now() -> TimeInterval { TimeInterval(clock_gettime_nsec_np(CLOCK_MONOTONIC)) / 1_000_000_000 }
 
     func applicationWillTerminate(_ notification: Notification) {
         lock.quit()
@@ -193,8 +200,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             inform(Strings.tapLostTitle, Strings.tapLost)
         case .notCovered:
             inform(Strings.notCoveredTitle, Strings.notCovered(lock.lastCoverage))
-        case .handedToLockScreen:
-            inform(Strings.handedOverTitle, Strings.handedOver)
         case .authenticated, .quitting, .debugDeadline:
             break
         }
@@ -259,7 +264,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             "accessibility: \(InputGuard.hasAccess ? "granted" : "not granted")",
             "unlock prompt: \(can ? "available" : "unavailable: \(error?.localizedDescription ?? "?")"), biometry: \(biometry)",
             "secure input: \(system.secureInput())",
-            "session: \(system.session()) → desktop \(lock.desktop)",
+            "session: \(system.reading()) → desktop \(lock.desktop)",
             "screens: \(NSScreen.screens.count)",
             "would lock: \(blockers.isEmpty ? "yes" : "no: \(blockers)")"
         ]
@@ -274,11 +279,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     #if DEBUG
     /// `--lock-for <seconds>` (debug builds only): lock at launch; after that many seconds, let go
     /// of the input and quit, whatever state Latch is in. Armed first thing at launch, before any
-    /// alert or lock control (QA D1). One timer on its own queue checks the monotonic clock (counting
-    /// sleep, immune to clock changes) four times a second, and does no I/O before it acts:
-    /// 1. the tap's own callback already passes every event once the deadline is reached;
-    /// 2. at the deadline the timer switches the tap off and asks the main thread to end the lock and quit;
-    /// 3. five seconds later, if the process is still alive, it exits from that queue.
+    /// alert or lock control. Three independent layers, each reading the monotonic clock (counting
+    /// sleep, immune to clock changes):
+    /// 1. the hard exit, armed first on its own queue, does nothing but `_exit` five seconds after
+    ///    the deadline: no shutdown work can hold it up (QA D1, round 2);
+    /// 2. the tap's own callback passes every event once the deadline is reached;
+    /// 3. at the deadline a second timer switches the tap off and asks the main thread to quit.
     /// Returns true if a lock was asked for.
     private func armDebugDeadlineIfAsked() -> Bool {
         let seconds: Double
@@ -291,15 +297,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         let deadline = clock_gettime_nsec_np(CLOCK_MONOTONIC) + UInt64(seconds * 1_000_000_000)
         let hardExit = deadline + 5_000_000_000
+        let exitTimer = DispatchSource.makeTimerSource(queue: DispatchQueue(label: "Latch hard exit"))
+        exitTimer.schedule(deadline: .now() + 0.25, repeating: 0.25, leeway: .milliseconds(20))
+        exitTimer.setEventHandler { if clock_gettime_nsec_np(CLOCK_MONOTONIC) >= hardExit { _exit(0) } }
+        exitTimer.resume()
+        hardExitTimer = exitTimer
+
         let input = self.input
         input.openAt(monotonicNanoseconds: deadline)
         let timer = DispatchSource.makeTimerSource(queue: DispatchQueue(label: "Latch debug deadline"))
         var released = false
         timer.schedule(deadline: .now() + 0.25, repeating: 0.25, leeway: .milliseconds(20))
         timer.setEventHandler { [weak self] in
-            let now = clock_gettime_nsec_np(CLOCK_MONOTONIC)
-            if now >= hardExit { _exit(0) }
-            guard now >= deadline, !released else { return }
+            guard clock_gettime_nsec_np(CLOCK_MONOTONIC) >= deadline, !released else { return }
             released = true
             input.forceOpen()
             MainRunLoop.perform {

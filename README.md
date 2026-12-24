@@ -14,15 +14,19 @@ offers, to unlock.
 - **Only Esc does anything.** Other keys, clicks, the trackpad, gestures, the media and
   brightness keys and shortcuts such as Command–Tab are dropped before macOS acts on them. Touch
   a locked Mac and a small "Locked · press Esc" message appears for a moment.
-- **"Locked" means locked.** Before it says so, Latch checks that its block really catches keys
-  and the trackpad, and it checks again every few seconds. If a later check fails, the lock stays,
-  Latch says it can't confirm it's catching every key, and a click opens the unlock prompt. While the macOS lock
-  screen is up or another user has the screen, Latch lets everything through and its menu says
-  so; it blocks again when your desktop is back. If it can't tell which is on screen, it doesn't
-  block and doesn't claim to.
+- **It says "Locked" only when it's blocking.** When locking, Latch reads back from macOS that its
+  block is switched on and covers the keyboard and the trackpad; if not, it doesn't lock.
+- **It never blocks the macOS lock screen or another user.** While the macOS lock screen is up, or
+  another user has the screen, Latch lets everything through and its menu says so. It blocks again
+  as soon as it sees your desktop is back. If it can't tell (for example, macOS said the screen
+  locked but never said it unlocked), it keeps not blocking, says so on screen, and offers **Block
+  Again** in its menu.
 - **Unlocking is macOS's own prompt.** Latch never sees, asks for or stores your password; it only
   learns whether macOS accepted you, not how. Cancel, a wrong finger or password, or a prompt left
   alone for a minute all leave the Mac locked.
+  - While the prompt is up, no key passes on its own: typing reaches the prompt once its password
+    field has focus. A plain click passes only onto the prompt itself, checked at the moment of the
+    click, so you can click its field or its buttons.
 - **Apps and agents keep working.** Only the *physical* keyboard, trackpad and mouse are
   blocked. Keystrokes and clicks that software posts (automation, AI agents, scripts) still
   reach the apps.
@@ -56,18 +60,20 @@ Read this before relying on it.
   - While the unlock prompt's own password field has focus, system shortcuts such as Command–Tab
     may work until the prompt closes.
 - **If Latch itself stops answering** for ten seconds, its block lets everything through until it
-  recovers, so a stuck Latch can't hold your Mac. It tells you afterwards how long that lasted.
+  recovers, so a stuck Latch can't hold your Mac. Afterwards it says it didn't respond for a while
+  and that input may have got through.
 - **If macOS stops its block** and it can't be restarted, the lock ends and Latch says so.
+- **Short gaps.** Latch looks up the prompt's window a few times a second, and the macOS lock screen
+  once a second; between looks, things can change. A click passes only onto the prompt as it is at
+  that moment, but the first second of a lock screen can still have clicks blocked.
 - **The Mac still sleeps when you close the lid** (or choose Sleep). If your Mac asks for a password
-  after sleep, the macOS lock screen comes first; after you unlock it, Latch is still locked.
+  after sleep, the macOS lock screen comes first; after you unlock it, Latch blocks again.
 - **One Latch at a time.** A second copy quits as soon as it starts.
 
 ## If the unlock prompt doesn't work
 
-If the prompt can't be shown or used three times in a row (macOS reports an error, or the prompt
-never appears), Latch locks the Mac with the **macOS lock screen** instead, and lets go once macOS
-shows it. You then unlock macOS itself. A cancel or a wrong password doesn't count: the prompt
-worked. This uses a private macOS call; if it's missing, Latch says so and stays locked.
+Latch stays locked, says it couldn't show the prompt, and Esc tries again. If macOS never shows it,
+the way out is the power button (below).
 
 ## If Latch ever gets stuck
 
@@ -117,7 +123,8 @@ log stream --predicate 'process == "Latch"'     # in another window, to watch wh
 ```
 
 locks at launch and, 30 seconds later, lets go of the input and quits, whatever state it is in
-(5 to 600 seconds); if it hasn't quit five seconds after that, it exits hard. Release builds don't
+(5 to 600 seconds); five seconds after that a separate timer ends the process, whatever else is
+happening. Release builds don't
 have this flag; the build fails if one does. Start it with `open` rather than by running the binary
 from Terminal: launched from Terminal, macOS may judge Accessibility access by Terminal's grant
 instead of Latch's. Quit any running Latch first: a second copy quits at once.

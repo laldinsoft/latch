@@ -4,19 +4,16 @@ import XCTest
 @testable import Latch
 
 // Stand-ins. Nothing in these tests installs an event tap, posts an event, shows a prompt, holds a
-// power assertion, locks the screen or opens a window.
+// power assertion or opens a window.
 
 @MainActor
 final class FakeInput: InputBlocking {
     var startSucceeds = true
     var working = true
     var reviveSucceeds = true
-    /// What the next coverage checks find.
-    var coverage = Coverage.full
-    /// Hold coverage answers until `answerCoverage()`.
-    var holdCoverage = false
-    private var pendingCoverage: [@MainActor (Coverage) -> Void] = []
-    private(set) var starts = 0, stops = 0, revives = 0, coverageChecks = 0
+    /// What the system's tap list would report; nil: our tap isn't in it.
+    var report: TapReport? = TapReport(enabled: true, coverage: .full)
+    private(set) var starts = 0, stops = 0, revives = 0, inspections = 0
     private(set) var applied: [(mode: TapMode, routing: PromptRouting, generation: Int, clickUnlocks: Bool)] = []
     var onSignal: ((InputDecision.Signal, Int) -> Void)?
     var onStallEnded: ((TimeInterval) -> Void)?
@@ -29,11 +26,7 @@ final class FakeInput: InputBlocking {
     func apply(_ mode: TapMode, _ routing: PromptRouting, generation: Int, clickUnlocks: Bool) {
         applied.append((mode, routing, generation, clickUnlocks))
     }
-    func checkCoverage(_ done: @escaping @MainActor (Coverage) -> Void) {
-        coverageChecks += 1
-        if holdCoverage { pendingCoverage.append(done) } else { done(coverage) }
-    }
-    func answerCoverage() { let p = pendingCoverage; pendingCoverage = []; p.forEach { $0(coverage) } }
+    func inspect() -> TapReport? { inspections += 1; return installed ? report : nil }
 
     var mode: TapMode? { applied.last?.mode }
     var routing: PromptRouting? { applied.last?.routing }
@@ -41,10 +34,12 @@ final class FakeInput: InputBlocking {
     var clickUnlocks: Bool { applied.last?.clickUnlocks ?? false }
     /// A signal captured now (or in an earlier generation) reaching the main thread.
     func press(_ signal: InputDecision.Signal, capturedIn generation: Int? = nil) { onSignal?(signal, generation ?? self.generation) }
-    /// Would the tap, as configured now, let this event through?
-    func passes(_ e: InputEvent) -> Bool {
+    /// Would the tap, as configured now, let this event through? (`onPrompt`: the window under the
+    /// pointer is the prompt's at that moment.)
+    func passes(_ e: InputEvent, onPrompt: Bool = true) -> Bool {
         guard let last = applied.last else { return true }
-        return InputFilter.decide(e, mode: last.mode, routing: last.routing, clickUnlocks: last.clickUnlocks).pass
+        return InputFilter.decide(e, mode: last.mode, routing: last.routing, clickUnlocks: last.clickUnlocks,
+                                  promptUnderPointer: { _ in onPrompt }).pass
     }
 }
 
@@ -81,8 +76,7 @@ final class FakeAwake: AwakeHolding {
     var holdSucceeds = true
     private(set) var held = false
     private(set) var holds = 0, releases = 0, nudges = 0
-    var isHolding: Bool { held && holdSucceeds }
-    func hold() -> Bool { held = true; holds += 1; return holdSucceeds }
+    func hold() -> Bool { if !held { holds += 1 }; held = true; return holdSucceeds }
     func release() { if held { releases += 1 }; held = false }
     func nudge() { nudges += 1 }
 }
@@ -91,10 +85,9 @@ final class FakeAwake: AwakeHolding {
 final class FakeNotice: LockNoticing {
     private(set) var shown: [String] = []
     private(set) var warning: String?
-    private(set) var warnings: [String] = []
     private(set) var hides = 0
     func show(_ text: String) { shown.append(text) }
-    func showWarning(_ text: String) { warning = text; warnings.append(text) }
+    func showWarning(_ text: String) { warning = text }
     func clearWarning() { warning = nil }
     func hide() { hides += 1 }
 }
@@ -103,18 +96,9 @@ final class FakeNotice: LockNoticing {
 final class FakeSystem: SystemStateReading {
     var hasAccessibility = true
     var secure = SecureInputState.off
-    var reading = SessionReading(onConsole: true, loginDone: true, screenLockKey: false)
+    var desktop = DesktopReading(onConsole: true, screenLockKey: false, loginWindowFront: false)
     func secureInput() -> SecureInputState { secure }
-    func session() -> SessionReading { reading }
-}
-
-@MainActor
-final class FakeLockScreen: LockScreenLocking {
-    var available = true
-    /// What asking does to the session (for example, the lock key appears).
-    var effect: (() -> Void)?
-    private(set) var asks = 0
-    func lockScreen() -> Bool { asks += 1; if available { effect?() }; return available }
+    func reading() -> DesktopReading { desktop }
 }
 
 /// Timers that only fire when the test says so.
@@ -143,8 +127,7 @@ final class FakeTimers {
 @MainActor
 final class Rig {
     let input = FakeInput(), auth = FakeAuth(), locator = FakeLocator(), awake = FakeAwake()
-    let notice = FakeNotice(), system = FakeSystem(), lockScreen = FakeLockScreen(), timers = FakeTimers()
-    var wall = Date(timeIntervalSince1970: 1_800_000_000)
+    let notice = FakeNotice(), system = FakeSystem(), timers = FakeTimers()
     var monotonic: TimeInterval = 1_000
     var uptime: UInt64 = 1_000_000_000
     var busy = false
@@ -154,22 +137,20 @@ final class Rig {
 
     lazy var lock: LockController = {
         var env = Environment()
-        env.now = { [unowned self] in wall }
         env.monotonic = { [unowned self] in monotonic }
         env.uptime = { [unowned self] in uptime }
         env.isBusy = { [unowned self] in busy }
         env.whenIdle = { [unowned self] block in idleQueue.append(block) }
         let c = LockController(input: input, auth: auth, locator: locator, awake: awake, notice: notice, system: system,
-                               lockScreen: lockScreen, scheduler: timers.scheduler, environment: env)
+                               scheduler: timers.scheduler, environment: env)
         c.onRefused = { [unowned self] in refused.append($0) }
         c.onReleased = { [unowned self] in released.append($0) }
         return c
     }()
 
     func runIdle() { let q = idleQueue; idleQueue = []; q.forEach { $0() } }
-    func advance(_ seconds: TimeInterval) { wall += seconds; monotonic += seconds; uptime += UInt64(seconds * 1e9) }
+    func advance(_ seconds: TimeInterval) { monotonic += seconds; uptime += UInt64(seconds * 1e9) }
 
-    /// Locks and lets the coverage check succeed.
     func engage(prompt: Bool = false) {
         lock.lock()
         if prompt { input.press(.escape) }
@@ -218,7 +199,7 @@ final class LockControllerTests: XCTestCase {
     }
 
     func testAnUnreadableSessionMeansNoLock() {
-        r.system.reading = SessionReading()
+        r.system.desktop = DesktopReading(onConsole: nil)
         r.lock.lock()
         guard case .desktopNotConfirmed? = r.refused.first?.first, r.refused.first?.count == 1 else {
             return XCTFail("\(r.refused)")
@@ -230,115 +211,33 @@ final class LockControllerTests: XCTestCase {
         r.input.startSucceeds = false
         r.lock.lock()
         XCTAssertEqual(r.released, [.tapLost])
-        XCTAssertEqual(r.lock.phase, .unlocked)
         XCTAssertEqual(r.awake.holds, 0)
     }
 
-    // MARK: Saying "Locked" only when it is (QA L4)
+    // MARK: The tap, read back (QA L4, round 2)
 
-    func testLockedIsSaidOnlyAfterCoverageIsSeen() {
-        r.input.holdCoverage = true
-        r.lock.lock()
-        XCTAssertEqual(r.lock.phase, .locked)
-        XCTAssertEqual(r.lock.protection, .checking)
-        XCTAssertEqual(r.input.mode, .blockAll, "already blocking while it checks")
-        XCTAssertTrue(r.notice.shown.isEmpty, "but not saying so")
-        r.input.answerCoverage()
-        XCTAssertEqual(r.lock.protection, .on)
-        XCTAssertEqual(r.notice.shown, [Strings.lockedNotice])
-    }
-
-    func testPartialCoverageEndsTheLockAtOnce() {
-        for cov in [Coverage(keyboard: false, mouse: true), Coverage(keyboard: true, mouse: false), Coverage(keyboard: false, mouse: false)] {
+    func testATapNotReportedWholeAtLockTimeEndsTheLockAtOnce() {
+        for report: TapReport? in [nil, TapReport(enabled: false, coverage: .full),
+                                   TapReport(enabled: true, coverage: Coverage(keyboard: false, mouse: true)),
+                                   TapReport(enabled: true, coverage: Coverage(keyboard: true, mouse: false))] {
             r = Rig()
-            r.input.coverage = cov
+            r.input.report = report
             r.lock.lock()
             assertFullyReleased(.notCovered)
-            XCTAssertEqual(r.lock.lastCoverage, cov)
             XCTAssertTrue(r.notice.shown.isEmpty, "never said Locked")
         }
     }
 
-    /// Review round 2: a failed check while locked must never end the lock (a slow check would be a
-    /// way to unlock). It says so, lets a click open the prompt, and checks again.
-    func testLosingCoverageLaterKeepsTheLockAndSaysSo() {
-        for cov in [Coverage(keyboard: false, mouse: true), Coverage(keyboard: true, mouse: false)] {
-            r = Rig()
-            r.engage()
-            r.input.coverage = cov
-            r.timers.fire(LockTiming.coverageInterval)
-            XCTAssertEqual(r.lock.phase, .locked)
-            XCTAssertTrue(r.released.isEmpty)
-            XCTAssertEqual(r.lock.protection, .unverified)
-            XCTAssertEqual(r.notice.warning, Strings.unverifiedNotice)
-            XCTAssertTrue(r.input.clickUnlocks)
-            XCTAssertEqual(r.input.mode, .blockAll)
-            r.input.coverage = .full
-            r.timers.fire(LockTiming.coverageInterval)
-            XCTAssertEqual(r.lock.protection, .on)
-            XCTAssertNil(r.notice.warning)
-            XCTAssertFalse(r.input.clickUnlocks)
-        }
-    }
-
-    func testARevivedTapIsCheckedAgainAndStaysLocked() {
+    func testARevivedTapIsReadBack() {
         r.engage()
         r.input.working = false
-        r.input.coverage = Coverage(keyboard: false, mouse: true)
         r.timers.fire(LockTiming.watchdogInterval)
         XCTAssertEqual(r.input.revives, 1)
-        XCTAssertEqual(r.lock.phase, .locked)
-        XCTAssertEqual(r.lock.protection, .unverified)
-    }
-
-    func testNoCoverageCheckDuringAPromptOrJustAfter() {
-        r.engage(prompt: true)
-        let checks = r.input.coverageChecks
-        r.timers.fire(LockTiming.coverageInterval)
-        XCTAssertEqual(r.input.coverageChecks, checks, "not while the prompt is up")
-        r.auth.answer(.cancelled)
-        r.timers.fire(LockTiming.coverageInterval)
-        XCTAssertEqual(r.input.coverageChecks, checks, "not just after it: its secure input can linger")
-        r.advance(LockController.quietAfterPrompt)
-        r.timers.fire(LockTiming.coverageInterval)
-        XCTAssertEqual(r.input.coverageChecks, checks + 1)
-    }
-
-    func testAQueuedLockIsCoalescedAndDroppedWhenStale() {
-        r.busy = true
-        r.lock.lock()
-        r.lock.lock()
-        XCTAssertEqual(r.idleQueue.count, 1, "one waiting request at most")
-        r.advance(LockController.deferredLockLimit + 1)
-        r.busy = false
-        r.runIdle()
-        XCTAssertEqual(r.input.starts, 0, "the alert stayed up too long: dropped")
-        r.busy = true
-        r.lock.lock()
-        r.busy = false
-        r.runIdle()
-        XCTAssertEqual(r.lock.protection, .on, "a prompt close is done")
-    }
-
-    func testAFailedHandOverWhilePausedSaysPaused() {
-        r.engage()
-        for _ in 1...3 { r.input.press(.escape); r.auth.answer(.unavailable(-1)) }
-        XCTAssertEqual(r.lock.protection, .handingOver)
-        r.system.reading.onConsole = false
-        r.lock.watchdogTick()
-        XCTAssertEqual(r.lock.protection, .paused(.away), "not blocking, so not 'handing over'")
-        r.timers.fire(LockTiming.handOverTimeout)
-        XCTAssertEqual(r.lock.protection, .paused(.away), "and never 'Locked' while passing everything")
-        XCTAssertEqual(r.input.mode, .passAll)
-    }
-
-    func testARevivedTapThatCoversStaysLocked() {
-        r.engage()
-        let checks = r.input.coverageChecks
-        r.input.working = false
-        r.timers.fire(LockTiming.watchdogInterval)
-        XCTAssertEqual(r.input.coverageChecks, checks + 1)
         XCTAssertEqual(r.lock.protection, .on)
+        r.input.working = false
+        r.input.report = TapReport(enabled: true, coverage: Coverage(keyboard: false, mouse: true))
+        r.timers.fire(LockTiming.watchdogInterval)
+        assertFullyReleased(.tapLost)
     }
 
     func testADisabledTapThatWontReviveEndsTheLock() {
@@ -351,19 +250,20 @@ final class LockControllerTests: XCTestCase {
 
     // MARK: The lock
 
-    func testLockingBlocksKeepsAwakeAndWatches() {
+    func testLockingBlocksKeepsAwakeWatchesAndSaysSo() {
         r.engage()
         XCTAssertEqual(r.lock.phase, .locked)
+        XCTAssertEqual(r.lock.protection, .on)
         XCTAssertEqual(r.input.mode, .blockAll)
         XCTAssertTrue(r.awake.held)
+        XCTAssertEqual(r.notice.shown, [Strings.lockedNotice])
         XCTAssertEqual(r.timers.live(LockTiming.watchdogInterval).count, 1)
         XCTAssertEqual(r.timers.live(LockTiming.userActivityInterval).count, 1)
-        XCTAssertEqual(r.timers.live(LockTiming.coverageInterval).count, 1)
         r.timers.fire(LockTiming.userActivityInterval)
         XCTAssertEqual(r.awake.nudges, 1)
     }
 
-    func testTouchesShowTheMessageOnlyWhileLocked() {
+    func testTouchesShowTheMessageOnlyWhileBlocking() {
         r.input.press(.touched)
         XCTAssertTrue(r.notice.shown.isEmpty, "unlocked")
         r.engage()
@@ -374,21 +274,60 @@ final class LockControllerTests: XCTestCase {
         XCTAssertEqual(r.notice.shown.count, 2, "not while the prompt is up")
     }
 
-    // MARK: Alerts and menus (QA L5)
+    // MARK: Alerts and menus
 
     func testALockAskedForInsideAnAlertOrMenuWaitsAndChecksAgain() {
         r.busy = true
         r.lock.lock()
         XCTAssertEqual(r.input.starts, 0, "not inside the alert")
-        XCTAssertEqual(r.idleQueue.count, 1)
         r.busy = false
         r.system.hasAccessibility = false   // something changed meanwhile
         r.runIdle()
         XCTAssertEqual(r.refused, [[.noAccessibility]], "the checks ran again")
-        XCTAssertEqual(r.input.starts, 0)
-        r.system.hasAccessibility = true
+    }
+
+    /// QA round 2, `testDeferredAgeRenewsAndSurvivesSession`: was, a requeue reset the clock and a
+    /// session change didn't drop it. Now: one request, one expiry from the press.
+    func testAWaitingLockKeepsItsTimeAndDiesWithAnyChange() {
+        r.busy = true
+        r.lock.lock(requestedAt: r.monotonic)
+        r.advance(1.9)
+        r.runIdle()                       // the default loop ran, but the alert is still up
+        XCTAssertEqual(r.idleQueue.count, 1, "the same request waits again")
+        r.advance(0.2)
+        r.busy = false
+        r.runIdle()
+        XCTAssertEqual(r.input.starts, 0, "2.1 s after the press: dropped")
+
+        for change in [{ self.r.lock.systemWillSleep() }, { self.r.lock.session(active: false); self.r.lock.session(active: true) }] {
+            r = Rig()
+            r.busy = true
+            r.lock.lock()
+            change()
+            r.busy = false
+            r.runIdle()
+            XCTAssertEqual(r.input.starts, 0, "dropped on sleep or a session change")
+        }
+    }
+
+    /// QA round 2, `testQueueCanRelockAfterSuccess`: was, an old request relocked after an unlock.
+    func testAWaitingLockDiesWithALockAndUnlock() {
+        r.busy = true
         r.lock.lock()
-        XCTAssertEqual(r.lock.protection, .on)
+        r.busy = false
+        r.engage(prompt: true)
+        r.auth.answer(.success)
+        r.runIdle()
+        XCTAssertEqual(r.released, [.authenticated])
+        XCTAssertEqual(r.input.starts, 1, "not locked again")
+        XCTAssertEqual(r.lock.phase, .unlocked)
+    }
+
+    func testOnlyOneRequestWaits() {
+        r.busy = true
+        r.lock.lock()
+        r.lock.lock()
+        XCTAssertEqual(r.idleQueue.count, 1)
     }
 
     // MARK: The prompt
@@ -397,9 +336,9 @@ final class LockControllerTests: XCTestCase {
         r.engage(prompt: true)
         XCTAssertEqual(r.auth.begins, 1)
         XCTAssertEqual(r.input.mode, .prompt)
-        XCTAssertEqual(r.input.routing, PromptRouting.none, "nothing passes until the prompt's window is found")
+        XCTAssertEqual(r.input.routing, PromptRouting.none)
+        XCTAssertEqual(r.locator.starts, 1, "windows already on screen are noted first")
         XCTAssertEqual(r.timers.live(LockTiming.promptTimeout).count, 1)
-        XCTAssertEqual(r.timers.live(LockTiming.routingInterval).count, 1)
     }
 
     func testSuccessUnlocksAndLetsEverythingGo() {
@@ -416,22 +355,32 @@ final class LockControllerTests: XCTestCase {
             r.auth.answer(outcome)
             XCTAssertEqual(r.lock.phase, .locked, "\(outcome)")
             XCTAssertEqual(r.input.mode, .blockAll, "\(outcome)")
-            XCTAssertTrue(r.input.installed)
             XCTAssertTrue(r.awake.held)
             XCTAssertEqual(r.notice.shown.last, text)
             XCTAssertTrue(r.released.isEmpty)
-            XCTAssertEqual(r.timers.live(LockTiming.promptTimeout).count, 0, "the prompt's timers stop with it")
-            XCTAssertEqual(r.timers.live(LockTiming.watchdogInterval).count, 1, "the lock's don't")
             r.input.press(.escape)
             XCTAssertEqual(r.auth.begins, 2, "Esc offers a new prompt")
         }
+    }
+
+    /// Round 3, item 8: no "Locked" message after a prompt unless blocking is confirmed right then.
+    func testNoLockedMessageAfterAPromptUnlessBlockingIsConfirmed() {
+        r.engage(prompt: true)
+        r.input.working = false          // the tap went off while the prompt was up
+        r.auth.answer(.cancelled)
+        XCTAssertEqual(r.notice.shown, [Strings.lockedNotice], "only the first, at lock time")
+        r = Rig()
+        r.engage(prompt: true)
+        r.system.desktop.screenLockKey = true
+        r.auth.answer(.failed)
+        XCTAssertFalse(r.notice.shown.contains(Strings.stillLockedNotice), "not over the lock screen")
     }
 
     func testAPromptLeftAloneTimesOutAndALateSuccessIsIgnored() {
         r.engage(prompt: true)
         r.timers.fire(LockTiming.promptTimeout)
         XCTAssertEqual(r.lock.phase, .locked)
-        XCTAssertEqual(r.auth.cancels, 1, "the prompt is taken down")
+        XCTAssertEqual(r.auth.cancels, 1)
         r.auth.answer(.success)
         XCTAssertEqual(r.lock.phase, .locked)
         XCTAssertTrue(r.released.isEmpty)
@@ -443,7 +392,6 @@ final class LockControllerTests: XCTestCase {
         XCTAssertEqual(r.lock.phase, .locked)
         XCTAssertEqual(r.auth.cancels, 1)
         r.input.press(.escape)
-        XCTAssertEqual(r.lock.phase, .authenticating(attempt: 2))
         r.auth.answer(.success, prompt: 1)
         XCTAssertEqual(r.lock.phase, .authenticating(attempt: 2), "the first prompt's answer counts for nothing")
         r.auth.answer(.success, prompt: 2)
@@ -461,15 +409,15 @@ final class LockControllerTests: XCTestCase {
     func testRoutingFollowsThePromptAndExpires() {
         r.engage(prompt: true)
         let rect = CGRect(x: 600, y: 300, width: 260, height: 317)
-        r.locator.current = PromptRouting(keyboardToPrompt: true, window: rect)
-        r.timers.fire(LockTiming.routingInterval)
+        r.locator.current = PromptRouting(window: rect, pid: 50)
+        r.lock.routingTick()
         XCTAssertEqual(r.input.routing?.window, rect)
-        XCTAssertEqual(r.input.routing?.validUntil, r.uptime + PromptRouting.lifetime, "valid for two lookups only")
+        XCTAssertEqual(r.input.routing?.validUntil, r.uptime + PromptRouting.lifetime)
         XCTAssertEqual(r.locator.moves, [rect], "pointer put on the prompt")
-        r.timers.fire(LockTiming.routingInterval)
+        r.lock.routingTick()
         XCTAssertEqual(r.locator.moves.count, 1, "not dragged back while it stays put")
         r.auth.answer(.failed)
-        XCTAssertEqual(r.input.routing, PromptRouting.none, "nothing reaches the old prompt's place once it's gone")
+        XCTAssertEqual(r.input.routing, PromptRouting.none)
     }
 
     // MARK: Interruptions
@@ -482,43 +430,26 @@ final class LockControllerTests: XCTestCase {
         XCTAssertTrue(r.input.installed)
     }
 
-    /// While another user has the screen, or the macOS lock screen is up, the tap passes everything and
-    /// Latch says so; it blocks again, after checking, when the desktop is back.
     func testAnotherUserOrTheLockScreenPauseTheLock() {
         r.engage(prompt: true)
         r.lock.session(active: false)
-        XCTAssertEqual(r.lock.phase, .locked)
         XCTAssertEqual(r.auth.cancels, 1)
         XCTAssertEqual(r.input.mode, .passAll)
         XCTAssertEqual(r.lock.protection, .paused(.away))
         XCTAssertFalse(r.awake.held, "no keep-awake while not blocking")
-        r.advance(6)
-        r.system.reading.onConsole = true
         r.lock.session(active: true)
         XCTAssertEqual(r.input.mode, .blockAll)
         XCTAssertEqual(r.lock.protection, .on)
         XCTAssertTrue(r.awake.held)
 
-        r.system.reading.screenLockKey = true
+        r.system.desktop.loginWindowFront = true
         r.lock.screen(locked: true)
         XCTAssertEqual(r.input.mode, .passAll)
         XCTAssertEqual(r.lock.protection, .paused(.screenLocked))
-        r.input.press(.touched)
-        XCTAssertEqual(r.notice.shown.filter { $0 == Strings.lockedNotice }.count, 1, "no message over the lock screen")
-        r.system.reading.screenLockKey = false
-        r.lock.screen(locked: false)
-        XCTAssertEqual(r.input.mode, .blockAll)
-        XCTAssertEqual(r.lock.phase, .locked, "still locked after the Mac's own unlock")
-    }
-
-    func testTheWatchdogNoticesTheLockScreenToo() {
-        r.engage()
-        r.system.reading.screenLockKey = true
-        r.timers.fire(LockTiming.watchdogInterval)
-        XCTAssertEqual(r.input.mode, .passAll)
-        r.system.reading.screenLockKey = false
-        r.timers.fire(LockTiming.watchdogInterval)
-        XCTAssertEqual(r.input.mode, .blockAll)
+        r.system.desktop.loginWindowFront = false
+        r.lock.watchdogTick()
+        XCTAssertEqual(r.input.mode, .blockAll, "loginwindow left the front: the desktop is back")
+        XCTAssertEqual(r.lock.phase, .locked)
     }
 
     // MARK: Things breaking
@@ -544,10 +475,12 @@ final class LockControllerTests: XCTestCase {
         XCTAssertEqual(r.released, [.debugDeadline], "once")
     }
 
-    func testAStallIsReportedWhenServiceResumes() {
+    /// Round 3, item 9: the stall message says only what is known.
+    func testAStallIsReportedWithoutClaimingMore() {
         r.engage()
         r.input.onStallEnded?(12.4)
         XCTAssertEqual(r.notice.shown.last, Strings.stalledNotice(seconds: 12))
+        XCTAssertFalse(Strings.stalledNotice(seconds: 12).contains("locked again"))
     }
 
     func testNothingHappensWhileUnlocked() {

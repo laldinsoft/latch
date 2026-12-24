@@ -5,7 +5,7 @@
 // which is why they are negative.
 // Usage: swift icon/make-icon.swift out.png        → 1024 × 1024
 //        swift icon/make-icon.swift out.png 16     → 16 × 16 (replaces sips' icon_16x16.png)
-// From designer/work/2026-12-24-latch-icon/final/ (SPEC.md there has the geometry), unchanged.
+// The designer's file, unchanged.
 import AppKit
 
 let out = CommandLine.arguments.count > 1 ? CommandLine.arguments[1] : "icon.png"

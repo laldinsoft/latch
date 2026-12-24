@@ -4,8 +4,8 @@ import LatchCore
 /// Latch's menu bar glyphs, drawn in code: a bolt and its keeper ring (Fable's design, chosen 24 Dec 2026).
 /// Open: the bar drawn back out of the ring, knob up. Locked: the bar through the ring, knob down. Told apart by
 /// shape, not colour. A template image, 21 × 18 pt, in the SVGs' coordinates (flipped, y down).
-/// Copied from designer/work/2026-12-24-latch-icon/final/menubar-glyph.swift; only the accessibility words now come
-/// from `Strings`. `icon/glyphs/` holds that script's PNGs, which the tests compare against.
+/// Copied from the designer's `menubar-glyph.swift`; only the accessibility words now come from `Strings`.
+/// `icon/glyphs/` holds that script's PNGs, which the tests compare against.
 func latchGlyph(locked: Bool) -> NSImage {
     let image = NSImage(size: NSSize(width: 21, height: 18), flipped: true) { _ in
         NSColor.black.set()

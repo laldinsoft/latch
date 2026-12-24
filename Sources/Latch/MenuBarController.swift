@@ -24,6 +24,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     private let quit = NSMenuItem(title: Strings.quit, action: nil, keyEquivalent: "q")
     private let lockedLine = NSMenuItem(title: Strings.lockedLine, action: nil, keyEquivalent: "")
     private let unlockItem = NSMenuItem(title: Strings.unlockItem, action: nil, keyEquivalent: "")
+    private let blockAgainItem = NSMenuItem(title: Strings.blockAgainItem, action: nil, keyEquivalent: "")
     private var separators: [NSMenuItem] = []
     private var shortcutAvailable = true
 
@@ -59,7 +60,8 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         updates.submenu = sub
 
         let wiring: [(NSMenuItem, Selector)] = [
-            (lockItem, #selector(lockChosen)), (unlockItem, #selector(unlockChosen)), (access, #selector(accessChosen)),
+            (lockItem, #selector(lockChosen)), (blockAgainItem, #selector(lockChosen)),
+            (unlockItem, #selector(unlockChosen)), (access, #selector(accessChosen)),
             (login, #selector(loginChosen)), (checkNow, #selector(checkChosen)), (autoCheck, #selector(autoCheckChosen)),
             (autoInstall, #selector(autoInstallChosen)), (installUpdate, #selector(installChosen)),
             (about, #selector(aboutChosen)), (quit, #selector(quitChosen))
@@ -67,7 +69,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         for (entry, action) in wiring { entry.target = self; entry.action = action }
 
         func separator() -> NSMenuItem { let s = NSMenuItem.separator(); separators.append(s); return s }
-        for i in [title, separator(), lockItem, hint, access, accessNote, lockedLine, unlockItem, separator(),
+        for i in [title, separator(), lockItem, hint, access, accessNote, lockedLine, blockAgainItem, unlockItem, separator(),
                   installUpdate, updates, login, about, quit] {
             menu.addItem(i)
         }
@@ -111,17 +113,14 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         item.button?.toolTip = Strings.tooltipNoShortcut
     }
 
-    /// What the locked menu's first line says: only "Locked" when it is (QA L1, L4).
+    /// What the locked menu's first line says: only "Locked" when it is.
     static func statusLine(_ protection: Protection) -> String {
         switch protection {
         case .on, .off: return Strings.lockedLine
-        case .checking: return Strings.checkingLine
         case .paused(.screenLocked): return Strings.pausedLockScreenLine
         case .paused(.away): return Strings.pausedAwayLine
         case .paused: return Strings.pausedUnknownLine
         case .typingLeaks(let owner): return Strings.typingLeaksLine(owner)
-        case .unverified: return Strings.unverifiedLine
-        case .handingOver: return Strings.handingOverLine
         }
     }
 
@@ -131,8 +130,10 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         lockedLine.isHidden = !locked
         lockedLine.title = Self.statusLine(protection)
         unlockItem.isHidden = !locked
+        // While Latch can't tell whether the desktop is back, choosing this says it is.
+        if case .paused(.unknown) = protection { blockAgainItem.isHidden = !locked } else { blockAgainItem.isHidden = true }
         // The bolt: shot through the ring only while keys and clicks really are blocked.
-        let blocking = locked && (protection == .on || protection == .handingOver)
+        let blocking = locked && protection == .on
         item.button?.image = latchGlyph(locked: blocking)
         item.button?.toolTip = locked ? Self.statusLine(protection) : (shortcutAvailable ? Strings.tooltip(shortcut) : Strings.tooltipNoShortcut)
     }
