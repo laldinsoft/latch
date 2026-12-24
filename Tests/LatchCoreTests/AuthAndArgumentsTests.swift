@@ -41,6 +41,15 @@ final class AuthAndArgumentsTests: XCTestCase {
         }
     }
 
+    func testOnlyDialogSizedWindowsCountAsThePrompt() {
+        let screens = [CGRect(x: 0, y: 0, width: 1512, height: 982), CGRect(x: 1512, y: 0, width: 2560, height: 1440)]
+        XCTAssertTrue(PromptProcess.isPlausibleWindow(CGRect(x: 556, y: 300, width: 400, height: 260), screens: screens))
+        XCTAssertFalse(PromptProcess.isPlausibleWindow(screens[0], screens: screens), "a full-screen layer")
+        XCTAssertFalse(PromptProcess.isPlausibleWindow(CGRect(x: 0, y: 0, width: 1200, height: 700), screens: screens),
+                       "over half the smaller screen")
+        XCTAssertFalse(PromptProcess.isPlausibleWindow(CGRect(x: 10, y: 10, width: 20, height: 20), screens: screens))
+    }
+
     func testShortcutText() {
         XCTAssertEqual(Shortcut.standard.symbols, "⌃⌥L")
         XCTAssertEqual(Shortcut.standard.spoken, "Control–Option–L")

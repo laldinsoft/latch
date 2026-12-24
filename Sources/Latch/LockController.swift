@@ -14,6 +14,8 @@ protocol InputBlocking: AnyObject {
     /// Switches a tap that macOS disabled back on. False if it stays off.
     func revive() -> Bool
     func apply(_ mode: TapMode, _ routing: PromptRouting)
+    /// The main thread is alive. If this stops for long while locked, the tap stops blocking.
+    func heartbeat()
     var onSignal: ((InputDecision.Signal) -> Void)? { get set }
 }
 
@@ -29,6 +31,8 @@ protocol Authenticating: AnyObject {
 
 @MainActor
 protocol PromptLocating: AnyObject {
+    /// A new prompt is about to show: forget what was learned about processes for the last one.
+    func promptStarted()
     /// Where the prompt's windows are and whether it has the keyboard, right now.
     func routing() -> PromptRouting
     /// Puts the pointer inside the prompt, so it can be clicked.
@@ -58,8 +62,10 @@ enum SecureInputState: Equatable {
 protocol SystemStateReading: AnyObject {
     var hasAccessibility: Bool { get }
     func secureInput() -> SecureInputState
-    /// The macOS lock screen (or the login window) is up.
-    var screenIsLocked: Bool { get }
+    /// The macOS lock screen (or the login window) is up; nil when this macOS doesn't say.
+    var screenIsLocked: Bool? { get }
+    /// This login session has the screen (not switched out for another user).
+    var sessionOnConsole: Bool { get }
 }
 
 /// Timers, replaceable in tests. Each returns a function that cancels it.
@@ -67,14 +73,18 @@ struct Scheduler {
     var repeating: @MainActor (TimeInterval, @escaping @MainActor () -> Void) -> () -> Void
     var once: @MainActor (TimeInterval, @escaping @MainActor () -> Void) -> () -> Void
 
+    /// Common run-loop modes, so the watchdog and the prompt's timeout keep running while a menu is
+    /// tracked or an alert is modal (a default-mode timer would wait for it to close).
     static let live = Scheduler(
         repeating: { interval, body in
-            let t = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { _ in MainActor.assumeIsolated { body() } }
+            let t = Timer(timeInterval: interval, repeats: true) { _ in MainActor.assumeIsolated { body() } }
             t.tolerance = interval / 10
+            RunLoop.main.add(t, forMode: .common)
             return { t.invalidate() }
         },
         once: { interval, body in
-            let t = Timer.scheduledTimer(withTimeInterval: interval, repeats: false) { _ in MainActor.assumeIsolated { body() } }
+            let t = Timer(timeInterval: interval, repeats: false) { _ in MainActor.assumeIsolated { body() } }
+            RunLoop.main.add(t, forMode: .common)
             return { t.invalidate() }
         })
 }
@@ -92,6 +102,11 @@ final class LockController {
     private let notice: LockNoticing
     private let system: SystemStateReading
     private let scheduler: Scheduler
+    private let now: () -> Date
+    /// When the "screen is locked" notification last came; for a few seconds after it, the session
+    /// dictionary saying "not locked" is taken as lag, not as an unlock.
+    private var lockNoticeAt: Date?
+    private var reportedSecureInput = false
 
     /// This login session has the screen (false while another user is switched in).
     private(set) var sessionActive = true
@@ -109,9 +124,9 @@ final class LockController {
     var onReleased: ((UnlockReason) -> Void)?
 
     init(input: InputBlocking, auth: Authenticating, locator: PromptLocating, awake: AwakeHolding,
-         notice: LockNoticing, system: SystemStateReading, scheduler: Scheduler = .live) {
+         notice: LockNoticing, system: SystemStateReading, scheduler: Scheduler = .live, now: @escaping () -> Date = Date.init) {
         self.input = input; self.auth = auth; self.locator = locator; self.awake = awake
-        self.notice = notice; self.system = system; self.scheduler = scheduler
+        self.notice = notice; self.system = system; self.scheduler = scheduler; self.now = now
         self.input.onSignal = { [weak self] signal in self?.received(signal) }
     }
 
@@ -158,16 +173,33 @@ final class LockController {
         applyMode()
     }
 
+    /// From the distributed notifications `com.apple.screenIsLocked` / `…Unlocked`.
     func screen(locked: Bool) {
+        lockNoticeAt = locked ? now() : nil
+        setScreenLocked(locked)
+    }
+
+    private func setScreenLocked(_ locked: Bool) {
         guard locked != screenLocked else { return }
         screenLocked = locked
         if locked { perform(machine.handle(.interrupted)) }
         applyMode()
     }
 
+    /// The session dictionary, read when locking and every second while locked. It catches a missed
+    /// notification either way, but doesn't overrule a fresh "locked" notification.
+    private func readScreenState() {
+        guard let locked = system.screenIsLocked else { return }
+        if !locked, let at = lockNoticeAt, now().timeIntervalSince(at) < Self.lockNoticeGrace { return }
+        setScreenLocked(locked)
+    }
+
+    static let lockNoticeGrace: TimeInterval = 5
+
     /// Once a second while engaged.
     func watchdogTick() {
         guard machine.isEngaged else { return }
+        input.heartbeat()
         if !system.hasAccessibility {
             perform(machine.handle(.mustRelease(.accessLost)))
             return
@@ -176,8 +208,17 @@ final class LockController {
             perform(machine.handle(.mustRelease(.tapLost)))
             return
         }
-        // The distributed notifications are the fast path; this catches any that were missed.
-        screen(locked: system.screenIsLocked)
+        let onConsole = system.sessionOnConsole
+        if onConsole != sessionActive { session(active: onConsole) }
+        readScreenState()
+        // Keystrokes into a secure field bypass every tap (TN2150). Latch can't stop that once locked;
+        // it records it.
+        if case .on(let owner) = system.secureInput(), !machine.isPrompting {
+            if !reportedSecureInput { NSLog("Latch: secure input turned on while locked (%@): its keystrokes bypass the lock", owner ?? "unknown app") }
+            reportedSecureInput = true
+        } else {
+            reportedSecureInput = false
+        }
     }
 
     /// A few times a second while the prompt is up.
@@ -235,8 +276,10 @@ final class LockController {
             return
         }
         awake.hold()
-        // A missed "screen unlocked" notice must not leave a new lock passing everything.
-        screenLocked = system.screenIsLocked
+        // A missed notification must not leave a new lock passing everything.
+        sessionActive = system.sessionOnConsole
+        readScreenState()
+        reportedSecureInput = false
         applyMode()
         cancelWatchdog = scheduler.repeating(LockTiming.watchdogInterval) { [weak self] in self?.watchdogTick() }
         cancelActivity = scheduler.repeating(LockTiming.userActivityInterval) { [weak self] in self?.awake.nudge() }
@@ -246,6 +289,7 @@ final class LockController {
     private func showPrompt(_ attempt: Int) {
         routing = .none
         pointerPlaced = false
+        locator.promptStarted()
         notice.hide()
         // Prompt mode with no prompt found yet: nothing passes until its windows are seen.
         applyMode()

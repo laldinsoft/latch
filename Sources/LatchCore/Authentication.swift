@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 
 /// LocalAuthentication's error codes (`LAError.Code`), so the mapping can be tested without the
@@ -55,5 +56,13 @@ public enum PromptProcess {
         // Anything shipped inside a LocalAuthentication framework (public or private).
         return path.contains("/LocalAuthentication.framework/") || path.contains("/LocalAuthenticationUI.framework/")
             || path.contains("/LocalAuthenticationCore.framework/")
+    }
+
+    /// A window of that process that could be the prompt: a dialog, not a full-screen layer. A window
+    /// covering half a screen or more is ignored, so clicks can't pass through it to the apps beneath.
+    public static func isPlausibleWindow(_ rect: CGRect, screens: [CGRect]) -> Bool {
+        guard rect.width >= 40, rect.height >= 40 else { return false }
+        let area = rect.width * rect.height
+        return !screens.contains { area >= 0.5 * $0.width * $0.height }
     }
 }

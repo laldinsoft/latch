@@ -18,8 +18,17 @@ final class SystemState: SystemStateReading {
         return .on(owner: name)
     }
 
-    var screenIsLocked: Bool {
-        (Self.session()?["CGSSessionScreenIsLocked"] as? NSNumber)?.boolValue ?? false
+    /// Not a documented key. When it is missing the value is nil, and only the notifications count.
+    var screenIsLocked: Bool? {
+        guard let session = Self.session() else { return nil }
+        // The key appears while locked; with the dictionary there and the key absent, it is unlocked.
+        return (session["CGSSessionScreenIsLocked"] as? NSNumber)?.boolValue ?? false
+    }
+
+    /// `kCGSessionOnConsoleKey` is documented (CGSession.h). Assumed true if unreadable, so a
+    /// missing value blocks rather than leaks.
+    var sessionOnConsole: Bool {
+        (Self.session()?[kCGSessionOnConsoleKey] as? NSNumber)?.boolValue ?? true
     }
 
     /// The process holding secure input, from the session dictionary. Not a documented key:

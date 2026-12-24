@@ -46,9 +46,15 @@ final class SystemPromptLocator: PromptLocating {
     private var known: [pid_t: Bool] = [:]
     private var logged: Set<String> = []
 
+    /// Process identities are looked up afresh for each prompt, so a reused process ID or one failed
+    /// lookup lasts one prompt at most.
+    func promptStarted() { known = [:] }
+
     func routing() -> PromptRouting {
         let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
             as? [[String: Any]] ?? []
+        // In the same top-left-origin coordinates as the window list: only sizes are compared.
+        let screens = NSScreen.screens.map(\.frame)
         var rects: [CGRect] = []
         for w in windows {
             guard let pid = (w[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
@@ -56,8 +62,9 @@ final class SystemPromptLocator: PromptLocating {
                   let bounds = CGRect(dictionaryRepresentation: boundsDict as CFDictionary),
                   (w[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1 > 0 else { continue }
             if isAuthenticationUI(pid) {
-                rects.append(bounds)
-                note("prompt window: pid \(pid) \(Self.path(of: pid) ?? "?") \(bounds)")
+                let plausible = PromptProcess.isPlausibleWindow(bounds, screens: screens)
+                if plausible { rects.append(bounds) }
+                note("prompt window: pid \(pid) \(Self.path(of: pid) ?? "?") \(bounds)\(plausible ? "" : " (ignored: too large or too small)")")
             }
         }
         let front = NSWorkspace.shared.frontmostApplication?.processIdentifier

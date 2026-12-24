@@ -95,7 +95,8 @@ final class Updater {
     /// The app's own updater: GitHub, the real installer, alerts, the lock's phase.
     static func live(settings: UpdateSettings, phase: @escaping () -> LockPhase) -> Updater {
         let current = AppVersion(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "")
-        return Updater(backend: LiveUpdateBackend(current: current), prompts: AlertPrompts(), current: current,
+        let prompts = AlertPrompts(suppressed: { phase() != .unlocked })
+        return Updater(backend: LiveUpdateBackend(current: current), prompts: prompts, current: current,
                        autoCheck: { settings.autoCheck },
                        autoInstall: { settings.autoCheck && settings.autoInstall },
                        mayRelaunch: { UpdateTiming.mayRelaunch(phase()) })
@@ -352,7 +353,13 @@ final class LiveUpdateBackend: UpdateBackend {
 
 @MainActor
 final class AlertPrompts: UpdatePrompts {
+    /// True while locked: a modal alert then could never be clicked away, so none is shown, and an
+    /// offer counts as "Not Now". (A check started just before locking can finish after it.)
+    private let suppressed: () -> Bool
+    init(suppressed: @escaping () -> Bool) { self.suppressed = suppressed }
+
     func inform(_ title: String, _ text: String) {
+        guard !suppressed() else { NSLog("Latch: not shown while locked: %@ %@", title, text); return }
         let a = NSAlert()
         a.messageText = title
         a.informativeText = text
@@ -361,6 +368,7 @@ final class AlertPrompts: UpdatePrompts {
     }
 
     func offer(_ release: ReleaseInfo, current: AppVersion?) -> Bool {
+        guard !suppressed() else { return false }
         let a = NSAlert()
         a.messageText = Strings.updateAvailableTitle(release.version.description)
         a.informativeText = Strings.updateAvailable(current?.description)

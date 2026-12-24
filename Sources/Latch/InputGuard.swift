@@ -79,6 +79,8 @@ final class InputGuard: InputBlocking {
 
     func apply(_ mode: TapMode, _ routing: PromptRouting) { context.apply(mode, routing) }
 
+    func heartbeat() { context.beat() }
+
     /// Debug builds: from this moment the tap passes everything and is switched off, whatever the
     /// main thread is doing. Safe to call from any thread.
     nonisolated func forceOpen() { context.forceOpen() }
@@ -97,7 +99,14 @@ final class TapContext: @unchecked Sendable {
         var deadline: UInt64?
         var touchPending = false
         var port: CFMachPort?
+        /// When the main thread last said it was alive (uptime, not counting sleep).
+        var heartbeat: UInt64?
     }
+
+    /// If the main thread stops answering for this long while locked, the tap passes everything
+    /// until it answers again: a hung Latch must not keep the Mac locked, and nothing could unlock
+    /// it (Esc and the prompt both need the main thread).
+    static let heartbeatLimit: UInt64 = 10 * 1_000_000_000
 
     private let state = OSAllocatedUnfairLock(uncheckedState: State())
     /// Hands a signal to the main thread. Set once, before the first tap is created.
@@ -109,8 +118,13 @@ final class TapContext: @unchecked Sendable {
     }
 
     func apply(_ mode: TapMode, _ routing: PromptRouting) {
-        state.withLockUnchecked { $0.mode = mode; $0.routing = routing }
+        let now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
+        state.withLockUnchecked { $0.mode = mode; $0.routing = routing; $0.heartbeat = now }
     }
+
+    func beat() { setHeartbeat(clock_gettime_nsec_np(CLOCK_UPTIME_RAW)) }
+
+    func setHeartbeat(_ uptimeNanoseconds: UInt64) { state.withLockUnchecked { $0.heartbeat = uptimeNanoseconds } }
 
     func setDeadline(_ nanoseconds: UInt64) { state.withLockUnchecked { $0.deadline = nanoseconds } }
 
@@ -125,10 +139,13 @@ final class TapContext: @unchecked Sendable {
 
     /// Runs on the tap's thread for every event.
     func handle(_ type: CGEventType, _ event: CGEvent) -> Unmanaged<CGEvent>? {
+        let uptime = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
         let (mode, routing, open, port) = state.withLockUnchecked { s -> (TapMode, PromptRouting, Bool, CFMachPort?) in
             let expired = s.deadline.map { clock_gettime_nsec_np(CLOCK_MONOTONIC) >= $0 } ?? false
             if expired { s.forcedOpen = true; s.mode = .passAll }
-            return (s.mode, s.routing, s.forcedOpen, s.port)
+            // A silent main thread opens the tap for as long as it stays silent.
+            let hung = s.heartbeat.map { uptime > $0 && uptime - $0 > Self.heartbeatLimit } ?? false
+            return (s.mode, s.routing, s.forcedOpen || hung, s.port)
         }
         switch type {
         case .tapDisabledByTimeout, .tapDisabledByUserInput:
@@ -186,7 +203,8 @@ private final class TapThread: Thread, @unchecked Sendable {
     }
 
     override func main() {
-        let source = CFMachPortCreateRunLoopSource(nil, port, 0)
+        // Nil if `start` gave up waiting and invalidated the port before this thread ran.
+        guard let source = CFMachPortCreateRunLoopSource(nil, port, 0) else { return }
         let current = CFRunLoopGetCurrent()
         CFRunLoopAddSource(current, source, .commonModes)
         lock.withLock { loop = current }

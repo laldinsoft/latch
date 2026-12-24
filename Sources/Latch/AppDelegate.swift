@@ -211,7 +211,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             "accessibility: \(InputGuard.hasAccess ? "granted" : "not granted")",
             "unlock prompt: \(can ? "available" : "unavailable: \(error?.localizedDescription ?? "?")"), biometry: \(biometry)",
             "secure input: \(system.secureInput())",
-            "screen locked: \(system.screenIsLocked)",
+            "screen locked: \(system.screenIsLocked.map { "\($0)" } ?? "unknown"), session on console: \(system.sessionOnConsole)",
             "screens: \(NSScreen.screens.count)",
             "would lock: \(blockers.isEmpty ? "yes" : "no: \(blockers)")"
         ]

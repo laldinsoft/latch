@@ -11,7 +11,8 @@ final class FakeInput: InputBlocking {
     var startSucceeds = true
     var working = true
     var reviveSucceeds = true
-    private(set) var starts = 0, stops = 0, revives = 0
+    private(set) var starts = 0, stops = 0, revives = 0, beats = 0
+    func heartbeat() { beats += 1 }
     private(set) var applied: [(TapMode, PromptRouting)] = []
     var onSignal: ((InputDecision.Signal) -> Void)?
     var installed = false
@@ -43,6 +44,8 @@ final class FakeAuth: Authenticating {
 final class FakeLocator: PromptLocating {
     var current = PromptRouting.none
     private(set) var moves: [CGRect] = []
+    private(set) var starts = 0
+    func promptStarted() { starts += 1 }
     func routing() -> PromptRouting { current }
     func movePointer(into rect: CGRect) { moves.append(rect) }
 }
@@ -68,7 +71,8 @@ final class FakeNotice: LockNoticing {
 final class FakeSystem: SystemStateReading {
     var hasAccessibility = true
     var secure = SecureInputState.off
-    var screenIsLocked = false
+    var screenIsLocked: Bool? = false
+    var sessionOnConsole = true
     func secureInput() -> SecureInputState { secure }
 }
 
@@ -101,13 +105,14 @@ final class LockControllerTests: XCTestCase {
     private var controller: LockController!
     private var refused: [[LockBlocker]] = []
     private var released: [UnlockReason] = []
+    private var clockNow = Date(timeIntervalSince1970: 1_800_000_000)
 
     override func setUp() async throws {
         input = FakeInput(); auth = FakeAuth(); locator = FakeLocator(); awake = FakeAwake()
         notice = FakeNotice(); system = FakeSystem(); timers = FakeTimers()
         refused = []; released = []
         controller = LockController(input: input, auth: auth, locator: locator, awake: awake, notice: notice,
-                                    system: system, scheduler: timers.scheduler)
+                                    system: system, scheduler: timers.scheduler, now: { [unowned self] in clockNow })
         controller.onRefused = { [unowned self] in refused.append($0) }
         controller.onReleased = { [unowned self] in released.append($0) }
     }
@@ -227,7 +232,7 @@ final class LockControllerTests: XCTestCase {
         input = FakeInput(); auth = FakeAuth(); locator = FakeLocator(); awake = FakeAwake()
         notice = FakeNotice(); system = FakeSystem(); timers = FakeTimers(); refused = []; released = []
         controller = LockController(input: input, auth: auth, locator: locator, awake: awake, notice: notice,
-                                    system: system, scheduler: timers.scheduler)
+                                    system: system, scheduler: timers.scheduler, now: { [unowned self] in clockNow })
         controller.onRefused = { [unowned self] in refused.append($0) }
         controller.onReleased = { [unowned self] in released.append($0) }
     }
@@ -310,9 +315,72 @@ final class LockControllerTests: XCTestCase {
         XCTAssertEqual(controller.phase, .locked, "still locked after the Mac's own unlock")
     }
 
+    // MARK: Review round (24 Dec)
+
+    func testTheWatchdogSendsTheHeartbeat() {
+        controller.lock()
+        let before = input.beats
+        timers.fire(LockTiming.watchdogInterval)
+        XCTAssertEqual(input.beats, before + 1)
+    }
+
+    /// A missed "session became active" notification must not leave later locks passing everything.
+    func testTheSessionIsReadAgainWhenLocking() {
+        controller.session(active: false)   // switched out…
+        controller.lock()                    // …and back, but the notification never came
+        XCTAssertEqual(input.mode, .blockAll)
+        system.sessionOnConsole = false
+        timers.fire(LockTiming.watchdogInterval)
+        XCTAssertEqual(input.mode, .passAll, "the watchdog notices a switch out too")
+        system.sessionOnConsole = true
+        timers.fire(LockTiming.watchdogInterval)
+        XCTAssertEqual(input.mode, .blockAll)
+    }
+
+    /// A fresh "screen is locked" notification isn't undone by a session dictionary that lags.
+    func testALockNoticeOutweighsALaggingDictionaryForAFewSeconds() {
+        controller.lock()
+        controller.screen(locked: true)
+        system.screenIsLocked = false
+        clockNow += 2
+        timers.fire(LockTiming.watchdogInterval)
+        XCTAssertEqual(input.mode, .passAll, "within the grace period")
+        clockNow += LockController.lockNoticeGrace
+        timers.fire(LockTiming.watchdogInterval)
+        XCTAssertEqual(input.mode, .blockAll, "after it, the dictionary wins")
+    }
+
+    func testWithoutTheDictionaryOnlyNotificationsCount() {
+        system.screenIsLocked = nil
+        controller.lock()
+        controller.screen(locked: true)
+        clockNow += 60
+        timers.fire(LockTiming.watchdogInterval)
+        XCTAssertEqual(input.mode, .passAll)
+        controller.screen(locked: false)
+        XCTAssertEqual(input.mode, .blockAll)
+    }
+
+    func testEachPromptStartsTheLocatorAfresh() {
+        lockAndPrompt()
+        input.press(.escape)
+        input.press(.escape)
+        XCTAssertEqual(locator.starts, 2)
+    }
+
+    func testUpdateAlertsAreNeverShownWhileLocked() {
+        var phase = LockPhase.locked
+        let prompts = AlertPrompts(suppressed: { phase != .unlocked })
+        XCTAssertFalse(prompts.offer(FakeBackend().release, current: AppVersion("0.1.0")), "an offer while locked is Not Now")
+        prompts.inform("title", "text")  // would hang the test in runModal if it were shown
+        phase = .authenticating(attempt: 1)
+        XCTAssertFalse(prompts.offer(FakeBackend().release, current: AppVersion("0.1.0")))
+    }
+
     func testAMissedScreenUnlockedNoticeDoesntWeakenTheNextLock() {
         controller.screen(locked: true)    // the Mac's lock screen, while Latch is unlocked
         system.screenIsLocked = false      // unlocked again, but the notice never came
+        clockNow += 30
         controller.lock()
         XCTAssertEqual(input.mode, .blockAll)
     }
