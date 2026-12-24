@@ -1,9 +1,12 @@
-import Foundation
+import AppKit
 
 /// One Latch at a time. An exclusive `flock` on a file in the user's own Application Support folder
 /// (stable, private, not cleaned like the temporary folder): the first copy holds it for its whole
 /// life, and a second copy that finds it held quits before doing anything. The kernel drops the lock
 /// when the holder exits or crashes, so a stale file never blocks the next launch.
+///
+/// A file that is replaced while held, or can't be opened, defeats the lock (QA, round 3), so the
+/// running apps are checked as well: `olderCopyRunning`.
 final class InstanceLock {
     enum Result: Equatable {
         case acquired
@@ -45,4 +48,20 @@ final class InstanceLock {
     }
 
     deinit { release() }
+
+    /// Another running copy of this app that started before this one (on a tie, the lower process ID
+    /// counts as first), so that of two copies starting together exactly one stays.
+    static func olderCopyRunning(bundleID: String? = Bundle.main.bundleIdentifier) -> Bool {
+        guard let bundleID else { return false }
+        let me = NSRunningApplication.current
+        return NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).contains {
+            !$0.isTerminated && $0.processIdentifier != me.processIdentifier
+                && startedFirst(($0.launchDate, $0.processIdentifier), than: (me.launchDate, me.processIdentifier))
+        }
+    }
+
+    static func startedFirst(_ a: (Date?, pid_t), than b: (Date?, pid_t)) -> Bool {
+        if let da = a.0, let db = b.0, da != db { return da < db }
+        return a.1 < b.1
+    }
 }

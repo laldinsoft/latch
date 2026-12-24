@@ -102,6 +102,8 @@ final class InputGuard: InputBlocking {
         return CGEvent.tapIsEnabled(tap: port)
     }
 
+    var revivals: Int { context.revivals }
+
     func apply(_ mode: TapMode, _ routing: PromptRouting, generation: Int, clickUnlocks: Bool) {
         context.apply(mode, routing, generation: generation, clickUnlocks: clickUnlocks)
     }
@@ -168,6 +170,8 @@ final class TapContext: @unchecked Sendable {
         var stalled = false
         /// A left-button press on the prompt was let through and not yet released.
         var pressInProgress = false
+        /// How many times the callback switched the tap back on after macOS disabled it.
+        var revivals = 0
     }
 
     /// If the main thread stops answering for this long while locked, the tap passes everything
@@ -178,13 +182,16 @@ final class TapContext: @unchecked Sendable {
     private let state = OSAllocatedUnfairLock(uncheckedState: State())
     /// Hands a signal, with the generation it was captured in, to the main thread.
     var deliver: (@Sendable (InputDecision.Signal, Int) -> Void)?
-    /// The process owning the topmost visible window under a point, read at the moment of a click on
-    /// the tap's thread. Replaced in tests.
-    let windowOwnerAt: @Sendable (CGPoint) -> Int32?
+    /// The number of the topmost visible window under a point, read at the moment of a click on the
+    /// tap's thread. Replaced in tests.
+    let windowAt: @Sendable (CGPoint) -> Int?
 
-    init(windowOwnerAt: @escaping @Sendable (CGPoint) -> Int32? = { TapContext.windowOwner(at: $0) }) {
-        self.windowOwnerAt = windowOwnerAt
+    init(windowAt: @escaping @Sendable (CGPoint) -> Int? = { TapContext.window(at: $0) }) {
+        self.windowAt = windowAt
     }
+
+    /// The tap's own revivals so far; the watchdog reads each one back (QA L4, round 3).
+    var revivals: Int { state.withLockUnchecked { $0.revivals } }
 
     var port: CFMachPort? {
         get { state.withLockUnchecked { $0.port } }
@@ -242,8 +249,11 @@ final class TapContext: @unchecked Sendable {
         switch type {
         case .tapDisabledByTimeout, .tapDisabledByUserInput:
             // macOS switches a slow tap off; switch it straight back on while it has work to do. The
-            // watchdog reads the tap's state back every second.
-            if mode != .passAll, !open, let port { CGEvent.tapEnable(tap: port, enable: true) }
+            // watchdog sees the count go up and reads the tap back before saying "Locked" again.
+            if mode != .passAll, !open, let port {
+                state.withLockUnchecked { $0.revivals += 1 }
+                CGEvent.tapEnable(tap: port, enable: true)
+            }
             return Unmanaged.passUnretained(event)
         default:
             break
@@ -255,13 +265,17 @@ final class TapContext: @unchecked Sendable {
             isRepeat: event.getIntegerValueField(.keyboardEventAutorepeat) != 0,
             command: event.flags.contains(.maskCommand),
             control: event.flags.contains(.maskControl),
+            shift: event.flags.contains(.maskShift),
+            option: event.flags.contains(.maskAlternate),
             // Software posts carry the poster's process ID; the keyboard, trackpad and mouse carry none.
             sourcePID: Int32(truncatingIfNeeded: event.getIntegerValueField(.eventSourceUnixProcessID)),
             location: event.location)
-        let owner = windowOwnerAt
+        let windowAt = self.windowAt
         let decision = InputFilter.decide(input, mode: mode, routing: routing, clickUnlocks: clickUnlocks,
                                           pressInProgress: pressing,
-                                          promptUnderPointer: { point in routing.pid != nil && owner(point) == routing.pid })
+                                          promptUnderPointer: { point in
+                                              routing.windowNumber != nil && windowAt(point) == routing.windowNumber
+                                          })
         if mode == .prompt, input.isFromHardware {
             switch kind {
             case .mouseDown: state.withLockUnchecked { $0.pressInProgress = decision.pass }
@@ -292,15 +306,14 @@ final class TapContext: @unchecked Sendable {
 
     /// The window list, read at the moment of a click (front to back). Only called for a plain left
     /// click inside the prompt's last known window, so its cost is paid once per click.
-    static func windowOwner(at point: CGPoint) -> Int32? {
+    static func window(at point: CGPoint) -> Int? {
         let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
         for w in list {
-            guard let pid = (w[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
-                  let boundsDict = w[kCGWindowBounds as String] as? NSDictionary,
+            guard let boundsDict = w[kCGWindowBounds as String] as? NSDictionary,
                   let bounds = CGRect(dictionaryRepresentation: boundsDict as CFDictionary),
                   (w[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1 > 0,
                   bounds.contains(point) else { continue }
-            return pid
+            return (w[kCGWindowNumber as String] as? NSNumber)?.intValue
         }
         return nil
     }

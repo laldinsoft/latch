@@ -167,6 +167,10 @@ public enum LockTiming {
     /// A lock asked for inside an alert or an open menu is done only if that closes within this long
     /// of the click or key press.
     public static let deferredLockLimit: TimeInterval = 2
+    /// Reading the tap back: this many tries, this far apart, before the lock ends (QA L4, round 3).
+    /// A list read can fail once without the tap being gone; four tries take under a second.
+    public static let verifyAttempts = 4
+    public static let verifyRetryInterval: TimeInterval = 0.25
 }
 
 /// Which input an event mask covers. Latch's tap asks for every event type; this reads back what the
@@ -195,6 +199,9 @@ public enum Protection: Equatable, Sendable {
     case off
     /// Blocking, and the tap reported enabled with keys and the mouse in its mask.
     case on
+    /// Engaged on this desktop, with the tap being switched on and read back (at lock time, on every
+    /// return from a pause, after a revival). Nothing says "Locked" until it is confirmed.
+    case verifying
     /// Engaged, but passing everything because this desktop isn't the one on screen, or Latch can't
     /// tell that it is.
     case paused(DesktopState)
@@ -204,7 +211,7 @@ public enum Protection: Equatable, Sendable {
     public var isBlocking: Bool {
         switch self {
         case .on, .typingLeaks: return true
-        case .off, .paused: return false
+        case .off, .paused, .verifying: return false
         }
     }
 

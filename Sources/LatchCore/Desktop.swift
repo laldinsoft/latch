@@ -79,17 +79,20 @@ public struct DesktopTracker: Equatable, Sendable {
     }
 
     private mutating func evaluate(_ r: DesktopReading, _ now: TimeInterval) -> DesktopState {
+        // `loginwindow` in front is recorded before anything else can return, so it is never lost when
+        // another sign is unreadable or also present (QA L1, round 3): seeing it leave later is then
+        // the evidence that the desktop is back.
+        if r.loginWindowFront == true {
+            startSpell(now)
+            loginWindowSeen = true
+        }
         guard let onConsole = r.onConsole else { return .unknown("macOS didn't say whether this session has the screen") }
         if !onConsole { startSpell(now); return .away }
         if let at = resignedAt, now - at < Self.grace { return .away }
         if r.screenLockKey { startSpell(now); return .screenLocked }
-        if r.loginWindowFront == true {
-            startSpell(now)
-            loginWindowSeen = true
-            return .screenLocked
-        }
+        if r.loginWindowFront == true { return .screenLocked }
         guard let since = spellSince else { return .active }
-        // In a spell: only positive evidence ends it.
+        // In a spell: only positive evidence ends it. An unknown front app is not evidence.
         if loginWindowSeen, r.loginWindowFront == false {
             endSpell()
             return .active

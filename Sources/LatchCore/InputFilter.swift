@@ -22,12 +22,16 @@ public struct PromptRouting: Equatable, Sendable {
     public var window: CGRect?
     /// The process that owns it.
     public var pid: Int32?
+    /// Its window number: a click passes only if this very window is under the pointer (QA L3,
+    /// round 3), not just any window of the same process.
+    public var windowNumber: Int?
     /// Uptime (CLOCK_UPTIME_RAW, ns) after which this routing is stale and counts as `.none`.
     public var validUntil: UInt64
 
-    public init(window: CGRect? = nil, pid: Int32? = nil, validUntil: UInt64 = .max) {
+    public init(window: CGRect? = nil, pid: Int32? = nil, windowNumber: Int? = nil, validUntil: UInt64 = .max) {
         self.window = window
         self.pid = pid
+        self.windowNumber = windowNumber
         self.validUntil = validUntil
     }
 
@@ -82,15 +86,21 @@ public struct InputEvent: Equatable, Sendable {
     public var isRepeat: Bool
     public var command: Bool
     public var control: Bool
+    public var shift: Bool
+    public var option: Bool
     /// The posting process for software input; 0 for the keyboard, trackpad and mouse.
     public var sourcePID: Int32
     public var location: CGPoint
 
     public init(kind: Kind, keyCode: UInt16 = 0, isRepeat: Bool = false, command: Bool = false, control: Bool = false,
-                sourcePID: Int32 = 0, location: CGPoint = .zero) {
+                shift: Bool = false, option: Bool = false, sourcePID: Int32 = 0, location: CGPoint = .zero) {
         self.kind = kind; self.keyCode = keyCode; self.isRepeat = isRepeat
-        self.command = command; self.control = control; self.sourcePID = sourcePID; self.location = location
+        self.command = command; self.control = control; self.shift = shift; self.option = option
+        self.sourcePID = sourcePID; self.location = location
     }
+
+    /// Command, Control, Shift or Option is held.
+    public var hasModifiers: Bool { command || control || shift || option }
 
     public var isFromHardware: Bool { sourcePID == 0 }
 }
@@ -152,8 +162,8 @@ public enum InputFilter {
 
     /// While the prompt is up, no key passes (QA L3, round 2). Typing reaches the prompt only through
     /// its own password field's secure input, which hides keystrokes from every tap (TN2150). Esc stays
-    /// Latch's and cancels. Clicks pass only on the prompt: a plain left click inside its window, and
-    /// only if the window under the pointer is the prompt's right now; then that press's drag and
+    /// Latch's and cancels. Clicks pass only on the prompt: a plain left click (no modifier held) inside its
+    /// window, and only if the window under the pointer is the prompt's own window right now; then that press's drag and
     /// release, so the click completes.
     private static func decideForPrompt(_ event: InputEvent, routing: PromptRouting, pressInProgress: Bool,
                                         promptUnderPointer: (CGPoint) -> Bool) -> InputDecision {
@@ -170,7 +180,7 @@ public enum InputFilter {
             // Lets the pointer move over the prompt; a move alone presses nothing.
             return routing.contains(event.location) ? .pass : .drop
         case .mouseDown:
-            guard !event.command, !event.control, routing.contains(event.location),
+            guard !event.hasModifiers, routing.contains(event.location),
                   promptUnderPointer(event.location) else { return .drop }
             return .pass
         case .mouseUp, .mouseDragged:

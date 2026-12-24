@@ -32,6 +32,8 @@ public enum Strings {
 
     // MARK: Menu, locked (only software can open it while locked)
     public static let lockedLine = "Locked · press Esc to unlock"
+    /// For the moment while the block is being switched on and read back.
+    public static let verifyingLine = "Checking that the block is on…"
     public static let pausedLockScreenLine = "Not blocking while the Mac's lock screen is up"
     public static let pausedAwayLine = "Not blocking while another user has the screen"
     public static let pausedUnknownLine = "Not blocking: Latch can't tell whether your desktop is back"

@@ -120,6 +120,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     static func statusLine(_ protection: Protection) -> String {
         switch protection {
         case .on, .off: return Strings.lockedLine
+        case .verifying: return Strings.verifyingLine
         case .paused(.screenLocked): return Strings.pausedLockScreenLine
         case .paused(.away): return Strings.pausedAwayLine
         case .paused: return Strings.pausedUnknownLine

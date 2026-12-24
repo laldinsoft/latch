@@ -23,10 +23,18 @@ final class FakeInput: InputBlocking {
     func stop() { stops += 1; installed = false }
     var isWorking: Bool { installed && working }
     func revive() -> Bool { revives += 1; if reviveSucceeds { working = true }; return reviveSucceeds }
+    /// The tap switching itself back on from its callback (`TapContext`), between ticks.
+    var revivals = 0
+    /// Reports for the next reads, in order, before `report` applies again (a read that fails once).
+    var nextReports: [TapReport?] = []
     func apply(_ mode: TapMode, _ routing: PromptRouting, generation: Int, clickUnlocks: Bool) {
         applied.append((mode, routing, generation, clickUnlocks))
     }
-    func inspect() -> TapReport? { inspections += 1; return installed ? report : nil }
+    func inspect() -> TapReport? {
+        inspections += 1
+        guard installed else { return nil }
+        return nextReports.isEmpty ? report : nextReports.removeFirst()
+    }
 
     var mode: TapMode? { applied.last?.mode }
     var routing: PromptRouting? { applied.last?.routing }
@@ -155,6 +163,11 @@ final class Rig {
         lock.lock()
         if prompt { input.press(.escape) }
     }
+
+    /// The tap read back again, until the tries run out (`LockTiming.verifyAttempts`).
+    func retryReads() {
+        for _ in 1..<LockTiming.verifyAttempts { timers.fire(LockTiming.verifyRetryInterval) }
+    }
 }
 
 @MainActor
@@ -216,16 +229,35 @@ final class LockControllerTests: XCTestCase {
 
     // MARK: The tap, read back (QA L4, round 2)
 
-    func testATapNotReportedWholeAtLockTimeEndsTheLockAtOnce() {
+    /// Round 3: read again a few times, under a second, before giving up; never "Locked" meanwhile.
+    func testATapNotReportedWholeAtLockTimeEndsTheLockAfterItsTries() {
         for report: TapReport? in [nil, TapReport(enabled: false, coverage: .full),
                                    TapReport(enabled: true, coverage: Coverage(keyboard: false, mouse: true)),
                                    TapReport(enabled: true, coverage: Coverage(keyboard: true, mouse: false))] {
             r = Rig()
             r.input.report = report
             r.lock.lock()
+            XCTAssertEqual(r.lock.protection, .verifying)
+            XCTAssertEqual(MenuBarController.statusLine(r.lock.protection), Strings.verifyingLine)
+            XCTAssertTrue(r.released.isEmpty, "not on the first read")
+            r.retryReads()
             assertFullyReleased(.notCovered)
+            XCTAssertEqual(r.input.inspections, LockTiming.verifyAttempts)
             XCTAssertTrue(r.notice.shown.isEmpty, "never said Locked")
+            XCTAssertEqual(r.awake.holds, 0)
         }
+    }
+
+    func testAReadThatFailsOnceAtLockTimeStillLocks() {
+        r.input.nextReports = [nil, TapReport(enabled: true, coverage: Coverage(keyboard: false, mouse: true))]
+        r.lock.lock()
+        XCTAssertTrue(r.notice.shown.isEmpty)
+        r.timers.fire(LockTiming.verifyRetryInterval)
+        XCTAssertEqual(r.lock.protection, .verifying)
+        r.timers.fire(LockTiming.verifyRetryInterval)
+        XCTAssertEqual(r.lock.protection, .on)
+        XCTAssertEqual(r.notice.shown, [Strings.lockedNotice], "said once it is true")
+        XCTAssertTrue(r.released.isEmpty)
     }
 
     func testARevivedTapIsReadBack() {
@@ -237,6 +269,8 @@ final class LockControllerTests: XCTestCase {
         r.input.working = false
         r.input.report = TapReport(enabled: true, coverage: Coverage(keyboard: false, mouse: true))
         r.timers.fire(LockTiming.watchdogInterval)
+        XCTAssertEqual(r.lock.protection, .verifying)
+        r.retryReads()
         assertFullyReleased(.tapLost)
     }
 
@@ -245,7 +279,10 @@ final class LockControllerTests: XCTestCase {
         r.input.working = false
         r.input.reviveSucceeds = false
         r.timers.fire(LockTiming.watchdogInterval)
+        XCTAssertEqual(r.lock.protection, .verifying)
+        r.retryReads()
         assertFullyReleased(.tapLost)
+        XCTAssertEqual(r.input.revives, LockTiming.verifyAttempts)
     }
 
     // MARK: The lock

@@ -106,8 +106,9 @@ public enum PromptPick: Equatable, Sendable {
         guard let index = candidates.first else { return .none }
         guard candidates.count == 1 else { return .ambiguous(count: candidates.count) }
         let prompt = windows[index]
+        // Any other window in front counts, the same process's included (QA L3, round 3).
         let blocker = windows[..<index].first {
-            $0.pid != prompt.pid && $0.alpha > 0 && $0.bounds.intersects(prompt.bounds)
+            $0.number != prompt.number && $0.alpha > 0 && $0.bounds.intersects(prompt.bounds)
         }
         return .found(prompt, occludedBy: blocker)
     }
@@ -115,13 +116,13 @@ public enum PromptPick: Equatable, Sendable {
     /// The routing this pick allows: a click route only if nothing else is in front of the prompt.
     public func routing(validUntil: UInt64) -> PromptRouting {
         guard case .found(let prompt, nil) = self else { return PromptRouting(validUntil: validUntil) }
-        return PromptRouting(window: prompt.bounds, pid: prompt.pid, validUntil: validUntil)
+        return PromptRouting(window: prompt.bounds, pid: prompt.pid, windowNumber: prompt.number, validUntil: validUntil)
     }
 
-    /// At the moment of a click: is the topmost visible window under `point` the prompt's process's?
+    /// At the moment of a click: is the topmost visible window under `point` the prompt's own window?
     /// `windows` front to back.
-    public static func ownerIsPrompt(at point: CGPoint, in windows: [WindowInfo], promptPID: Int32) -> Bool {
+    public static func isPromptWindow(at point: CGPoint, in windows: [WindowInfo], promptWindow: Int) -> Bool {
         guard let top = windows.first(where: { $0.alpha > 0 && $0.bounds.contains(point) }) else { return false }
-        return top.pid == promptPID
+        return top.number == promptWindow
     }
 }

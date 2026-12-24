@@ -65,6 +65,33 @@ final class DesktopAndPickTests: XCTestCase {
         guard case .unknown = t.read(noFront, at: 10) else { return XCTFail() }
     }
 
+    /// QA round 3, `testLostFrontEvidence`: after a sleep, the session dictionary is unreadable while
+    /// `loginwindow` is in front, then readable with no front app known. Was: blocking resumed. Now the
+    /// first reading starts the spell and records `loginwindow`, and an unknown front app ends nothing.
+    func testLoginWindowIsRecordedEvenWhenTheSessionIsUnreadable() {
+        var t = DesktopTracker()
+        guard case .unknown = t.read(DesktopReading(onConsole: nil, loginWindowFront: true), at: 0) else { return XCTFail() }
+        XCTAssertTrue(t.inSpell)
+        XCTAssertTrue(t.loginWindowSeen)
+        let noFront = DesktopReading(onConsole: true, screenLockKey: false, loginWindowFront: nil)
+        XCTAssertEqual(t.read(noFront, at: 1), .screenLocked)
+        for s in stride(from: 6.0, through: 36, by: 1) {
+            guard case .unknown = t.read(noFront, at: s) else { return XCTFail("\(s) s: \(t.state)") }
+        }
+        XCTAssertEqual(t.read(desk, at: 40), .active, "loginwindow seen to leave: back")
+    }
+
+    /// QA round 3, `testBothSignsTogether`: the key and `loginwindow` both seen. Was: `loginwindow`
+    /// forgotten, so after the lock screen Latch couldn't tell and paused. Now both are kept, and
+    /// `loginwindow` leaving the front ends the spell at once.
+    func testBothSignsAreKept() {
+        var t = DesktopTracker()
+        let both = DesktopReading(onConsole: true, screenLockKey: true, loginWindowFront: true)
+        for s in 0..<10 { XCTAssertEqual(t.read(both, at: TimeInterval(s)), .screenLocked) }
+        XCTAssertTrue(t.loginWindowSeen)
+        XCTAssertEqual(t.read(desk, at: 11), .active)
+    }
+
     func testNotificationsEndASpell() {
         var t = DesktopTracker()
         t.screenLockedNotice(at: 0)
@@ -119,15 +146,25 @@ final class DesktopAndPickTests: XCTestCase {
     /// already on screen isn't this prompt.
     func testAWindowFromBeforeThePromptDoesntCount() {
         XCTAssertEqual(PromptPick.choose([w(82, 7, dialog, prompt: true, before: true)], screens: [main]), .none)
-        let pick = PromptPick.choose([w(82, 7, dialog, prompt: true, before: true), w(83, 7, dialog, prompt: true)], screens: [main])
+        let pick = PromptPick.choose([w(83, 7, dialog, prompt: true), w(82, 7, dialog, prompt: true, before: true)], screens: [main])
         guard case .found(let p, nil) = pick else { return XCTFail("\(pick)") }
         XCTAssertEqual(p.number, 83)
+    }
+
+    /// QA round 3, `testSameProcessOldWindowAndModifiedClicks`: an older window of the same process in
+    /// front of the new prompt. Was: clicks passed, since the process matched. Now the window number
+    /// counts: it covers the prompt, so no click route.
+    func testASameProcessWindowInFrontStopsClicks() {
+        let old = w(80, 7, dialog, prompt: true, before: true)
+        let pick = PromptPick.choose([old, w(81, 7, dialog, prompt: true)], screens: [main])
+        XCTAssertEqual(pick, .found(w(81, 7, dialog, prompt: true), occludedBy: old))
+        XCTAssertTrue(pick.routing(validUntil: 9).isEmpty)
     }
 
     func testOneWindowGivesAClickRoute() {
         let pick = PromptPick.choose([w(1, 7, CGRect(x: 0, y: 0, width: 1920, height: 25), prompt: false), w(2, 50, dialog, prompt: true)],
                                      screens: [main])
-        XCTAssertEqual(pick.routing(validUntil: 9), PromptRouting(window: dialog, pid: 50, validUntil: 9))
+        XCTAssertEqual(pick.routing(validUntil: 9), PromptRouting(window: dialog, pid: 50, windowNumber: 2, validUntil: 9))
     }
 
     func testAWindowInFrontOfThePromptStopsClicks() {
@@ -135,11 +172,12 @@ final class DesktopAndPickTests: XCTestCase {
         let pick = PromptPick.choose([cover, w(2, 50, dialog, prompt: true)], screens: [main])
         XCTAssertEqual(pick, .found(w(2, 50, dialog, prompt: true), occludedBy: cover))
         XCTAssertNil(pick.routing(validUntil: 9).window)
-        for harmless in [w(3, 99, dialog, prompt: false, alpha: 0), w(4, 50, dialog.insetBy(dx: 10, dy: 10), prompt: false)] {
-            guard case .found(_, nil) = PromptPick.choose([harmless, w(2, 50, dialog, prompt: true)], screens: [main]) else {
-                return XCTFail("\(harmless)")
-            }
-        }
+        guard case .found(_, nil) = PromptPick.choose([w(3, 99, dialog, prompt: false, alpha: 0), w(2, 50, dialog, prompt: true)],
+                                                      screens: [main]) else { return XCTFail("an invisible window") }
+        // The prompt's own process, another window: it covers too (QA L3, round 3).
+        let own = w(4, 50, dialog.insetBy(dx: 10, dy: 10), prompt: false)
+        XCTAssertEqual(PromptPick.choose([own, w(2, 50, dialog, prompt: true)], screens: [main]),
+                       .found(w(2, 50, dialog, prompt: true), occludedBy: own))
     }
 
     func testFullScreenAndTinyPromptProcessWindowsAreIgnored() {
@@ -148,15 +186,18 @@ final class DesktopAndPickTests: XCTestCase {
         XCTAssertEqual(pick, .none)
     }
 
-    /// At the moment of a click: the topmost visible window under the point must be the prompt's.
+    /// At the moment of a click: the topmost visible window under the point must be the prompt's own
+    /// window, not just one of its process's.
     func testTheWindowUnderTheClickDecides() {
         let windows = [w(1, 99, CGRect(x: 600, y: 300, width: 50, height: 50), prompt: false),
+                       w(5, 50, CGRect(x: 600, y: 500, width: 50, height: 50), prompt: true),
                        w(2, 99, dialog, prompt: false, alpha: 0),
                        w(3, 50, dialog, prompt: true),
                        w(4, 12, main, prompt: false)]
-        XCTAssertTrue(PromptPick.ownerIsPrompt(at: CGPoint(x: 300, y: 300), in: windows, promptPID: 50), "invisible window ignored")
-        XCTAssertFalse(PromptPick.ownerIsPrompt(at: CGPoint(x: 620, y: 320), in: windows, promptPID: 50), "covered there")
-        XCTAssertFalse(PromptPick.ownerIsPrompt(at: CGPoint(x: 1500, y: 900), in: windows, promptPID: 50), "outside the prompt")
-        XCTAssertFalse(PromptPick.ownerIsPrompt(at: CGPoint(x: 300, y: 300), in: [], promptPID: 50), "gone")
+        XCTAssertTrue(PromptPick.isPromptWindow(at: CGPoint(x: 300, y: 300), in: windows, promptWindow: 3), "invisible window ignored")
+        XCTAssertFalse(PromptPick.isPromptWindow(at: CGPoint(x: 620, y: 320), in: windows, promptWindow: 3), "covered there")
+        XCTAssertFalse(PromptPick.isPromptWindow(at: CGPoint(x: 620, y: 520), in: windows, promptWindow: 3), "the same process's other window")
+        XCTAssertFalse(PromptPick.isPromptWindow(at: CGPoint(x: 1500, y: 900), in: windows, promptWindow: 3), "outside the prompt")
+        XCTAssertFalse(PromptPick.isPromptWindow(at: CGPoint(x: 300, y: 300), in: [], promptWindow: 3), "gone")
     }
 }

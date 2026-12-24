@@ -13,6 +13,8 @@ protocol InputBlocking: AnyObject {
     var isWorking: Bool { get }
     /// Switches a tap that macOS disabled back on. False if it stays off.
     func revive() -> Bool
+    /// How many times the tap switched itself back on from its own callback, between watchdog ticks.
+    var revivals: Int { get }
     /// `generation` is stamped on every signal the tap sends, so the controller can drop signals
     /// captured before a session change, a sleep, a lock or an unlock. `clickUnlocks`: a click asks
     /// for the prompt.
@@ -66,8 +68,9 @@ protocol LockNoticing: AnyObject {
 
 enum SecureInputState: Equatable {
     case off
-    /// `isPrompt`: the holder is the unlock prompt itself.
-    case on(owner: String?, isPrompt: Bool)
+    /// `isPrompt`: the holder is the system's authentication interface. That alone doesn't make it
+    /// Latch's prompt: another app's dialog is drawn by the same process (QA L4, round 3).
+    case on(owner: String?, isPrompt: Bool, pid: Int32? = nil)
 }
 
 @MainActor
@@ -141,7 +144,17 @@ final class LockController {
     /// One lock asked for inside an alert or menu: when it was asked for, and in which generation.
     private var pendingLock: (at: TimeInterval, generation: Int)?
 
+    /// A return to blocking being read back: the try, what a final failure means, and whether success
+    /// says "Locked" (only at lock time).
+    private var verifying: (attempt: Int, failure: UnlockReason, announce: Bool)?
+    private var cancelVerify: (() -> Void)?
+    /// The tap's own revivals already read back.
+    private var revivalsChecked = 0
+
     private(set) var routing = PromptRouting.none
+    /// The process of the window found as this prompt, once found: the only secure-input holder that
+    /// is Latch's own prompt.
+    private var promptPID: Int32?
     private var promptWindow: CGRect?
     private var promptDeadline: TimeInterval = 0
     /// What the tap list reported when a lock was refused as `.notCovered`, for the alert.
@@ -180,7 +193,7 @@ final class LockController {
         var blockers: [LockBlocker] = []
         if !system.hasAccessibility { blockers.append(.noAccessibility) }
         if let why = auth.problem() { blockers.append(.cannotAuthenticate(why)) }
-        if case .on(let owner, _) = system.secureInput() { blockers.append(.secureInput(owner: owner)) }
+        if case .on(let owner, _, _) = system.secureInput() { blockers.append(.secureInput(owner: owner)) }
         switch desktop {
         case .active: break
         case .screenLocked: blockers.append(.desktopNotConfirmed("the Mac's lock screen is up"))
@@ -281,6 +294,8 @@ final class LockController {
         // An Esc or a lock request from before the sleep is stale after it (QA A1, round 2).
         generation += 1
         pendingLock = nil
+        // A check under way would act on what it knew before the sleep; the watchdog starts it afresh.
+        stopVerifying()
         perform(machine.handle(.interrupted))
         applyMode()
     }
@@ -306,6 +321,7 @@ final class LockController {
         NSLog("Latch: desktop %@", String(describing: now))
         guard machine.isEngaged else { return }
         if !now.isActive {
+            stopVerifying()
             perform(machine.handle(.interrupted))
             awake.release()
             notice.hide()
@@ -316,23 +332,59 @@ final class LockController {
             if case .unknown = now { notice.showWarning(Strings.pausedUnknownNotice) }
             applyMode()
         } else {
-            // Back on an active desktop: block again.
+            // Back on an active desktop (the unlocked notice, session active, Block Again, or a read).
             notice.clearWarning()
-            resumeBlocking(announce: false)
+            verifyBlocking(failure: .tapLost, announce: false)
         }
     }
 
-    /// Blocks again after a pause or a revival, if the tap is reported whole; otherwise ends the lock.
-    private func resumeBlocking(announce: Bool) {
-        guard let report = input.inspect(), report.enabled, report.coverage.isFull else {
-            NSLog("Latch: the tap isn't reported whole (%@); letting go", String(describing: input.inspect()))
-            perform(machine.handle(.mustRelease(.tapLost)))
+    /// The one way back to blocking (QA L4, round 3), at lock time, on every return from a pause, and
+    /// after any revival, the watchdog's or the tap's own: switch the tap on if it is off, then read it
+    /// back from the system's tap list. A failed or partial read is tried again, `verifyAttempts`
+    /// times in all, `verifyRetryInterval` apart; only then does the lock end, for `failure`. Until the
+    /// read succeeds the tap blocks if it can, but nothing says "Locked".
+    private func verifyBlocking(failure: UnlockReason, announce: Bool) {
+        stopVerifying()
+        verifying = (0, failure, announce)
+        setProtection(.verifying)
+        applyMode()
+        verifyOnce()
+    }
+
+    private func verifyOnce() {
+        guard var v = verifying, machine.isEngaged, desktop.isActive else { return }
+        v.attempt += 1
+        verifying = v
+        revivalsChecked = input.revivals
+        if !input.isWorking, input.revive() { NSLog("Latch: the tap was off and is back on") }
+        let report = input.inspect()
+        if input.isWorking, let report, report.enabled, report.coverage.isFull {
+            verifying = nil
+            if !awake.hold() { NSLog("Latch: couldn't hold every keep-awake assertion; retrying every 30 s") }
+            setProtection(.on)
+            applyMode()
+            // Secure input may have come on meanwhile: decide that before saying anything.
+            checkSecureInput()
+            if v.announce { showIfBlocking(Strings.lockedNotice) }
             return
         }
-        awake.hold()
-        setProtection(.on)
-        applyMode()
-        if announce { showIfBlocking(Strings.lockedNotice) }
+        guard v.attempt >= LockTiming.verifyAttempts else {
+            NSLog("Latch: the tap isn't reported whole yet (%@); trying again", String(describing: report))
+            cancelVerify = scheduler.once(LockTiming.verifyRetryInterval) { [weak self] in
+                self?.cancelVerify = nil
+                self?.verifyOnce()
+            }
+            return
+        }
+        verifying = nil
+        NSLog("Latch: the tap isn't reported whole after %d tries (%@); letting go", v.attempt, String(describing: report))
+        if v.failure == .notCovered { lastCoverage = report?.coverage ?? Coverage(keyboard: false, mouse: false) }
+        perform(machine.handle(.mustRelease(v.failure)))
+    }
+
+    private func stopVerifying() {
+        cancelVerify?(); cancelVerify = nil
+        verifying = nil
     }
 
     /// Once a second while engaged.
@@ -342,36 +394,46 @@ final class LockController {
             perform(machine.handle(.mustRelease(.accessLost)))
             return
         }
-        if !input.isWorking {
-            guard input.revive() else {
-                perform(machine.handle(.mustRelease(.tapLost)))
-                return
-            }
-            // A revived tap is read back before anything is said about it.
-            NSLog("Latch: the tap was off and is back on")
-            guard let report = input.inspect(), report.enabled, report.coverage.isFull else {
-                perform(machine.handle(.mustRelease(.tapLost)))
-                return
-            }
-        }
+        // A return from a pause starts its own check here.
         refreshDesktop()
-        guard machine.isEngaged, desktop.isActive, machine.phase == .locked else { return }
-        // Keystrokes into another app's secure field bypass every tap (TN2150): say so on screen,
-        // and let a click ask for the prompt, since Esc can't reach Latch then.
+        guard machine.isEngaged, desktop.isActive, verifying == nil else { return }
+        // The tap is off, or switched itself back on since the last check, or a check was cut short
+        // by a sleep: read it back again.
+        if !input.isWorking || input.revivals != revivalsChecked || protection == .verifying {
+            NSLog("Latch: the tap was switched off or back on; checking it again")
+            verifyBlocking(failure: .tapLost, announce: false)
+            return
+        }
+        checkSecureInput()
+    }
+
+    /// Keystrokes into a secure field bypass every tap (TN2150), so Esc can't reach Latch either. The
+    /// only holder that is fine is Latch's own prompt, showing now (QA L4, round 3); for any other
+    /// holder, another app's dialog drawn by the same system process included, say so on screen and
+    /// let a click ask for the prompt.
+    private func checkSecureInput() {
+        guard protection == .on || protection.clickUnlocks else { return }
+        let leak: String??
         switch system.secureInput() {
-        case .on(let owner, false):
-            if protection != .typingLeaks(owner: owner) {
-                NSLog("Latch: secure input turned on while locked (%@): its keystrokes bypass the lock", owner ?? "unknown app")
-                setProtection(.typingLeaks(owner: owner))
-                notice.showWarning(Strings.typingLeaksNotice(owner))
-                applyMode()
-            }
-        case .off, .on(_, true):
-            if case .typingLeaks = protection {
-                notice.clearWarning()
-                setProtection(.on)
-                applyMode()
-            }
+        case .off:
+            leak = nil
+        case .on(let owner, let isPrompt, let pid):
+            // Our prompt's window not found yet: wait for it (a fifth of a second) rather than flash
+            // a warning.
+            if machine.isPrompting, isPrompt, promptPID == nil { return }
+            let ours = machine.isPrompting && isPrompt && pid != nil && pid == promptPID
+            leak = ours ? nil : .some(owner)
+        }
+        if let owner = leak {
+            guard protection != .typingLeaks(owner: owner) else { return }
+            NSLog("Latch: secure input is on while locked (%@): its keystrokes bypass the lock", owner ?? "unknown app")
+            setProtection(.typingLeaks(owner: owner))
+            notice.showWarning(Strings.typingLeaksNotice(owner))
+            applyMode()
+        } else if case .typingLeaks = protection {
+            notice.clearWarning()
+            setProtection(.on)
+            applyMode()
         }
     }
 
@@ -379,6 +441,7 @@ final class LockController {
     func routingTick() {
         guard machine.isPrompting, desktop.isActive else { return }
         routing = locator.routing(validUntil: env.uptime() + PromptRouting.lifetime)
+        if let pid = routing.pid { promptPID = pid }
         // Follow the prompt: when it appears or moves, put the pointer on it if it isn't already.
         if let window = routing.window, window != promptWindow {
             promptWindow = window
@@ -420,16 +483,20 @@ final class LockController {
             endPrompt()
             auth.cancel()
             applyMode()
+            checkSecureInput()
             reshowWarning()
         case .promptEnded(let outcome):
             endPrompt()
             applyMode()
+            // Without the prompt, any secure-input holder is a leak: decide before saying "Locked".
+            checkSecureInput()
             switch outcome {
             case .cancelled, .success: showIfBlocking(Strings.lockedNotice)
             case .failed: showIfBlocking(Strings.stillLockedNotice)
             case .unavailable:
-                // Stays locked and says so; the power button is the way out if it never comes back.
-                if desktop.isActive { notice.show(Strings.promptUnavailableNotice) }
+                // Stays locked and says so, but only if blocking is confirmed now (QA L4, round 3); the
+                // power button is the way out if the prompt never comes back.
+                showIfBlocking(Strings.promptUnavailableNotice)
             }
             reshowWarning()
         case .release(let reason):
@@ -446,26 +513,19 @@ final class LockController {
         }
         generation += 1
         pendingLock = nil
-        // Read the tap back from the system before saying anything (QA L4, round 2).
-        guard let report = input.inspect(), report.enabled, report.coverage.isFull else {
-            lastCoverage = input.inspect()?.coverage ?? Coverage(keyboard: false, mouse: false)
-            NSLog("Latch: the tap isn't reported whole at lock time (%@)", String(describing: input.inspect()))
-            perform(machine.handle(.mustRelease(.notCovered)))
-            return
-        }
-        setProtection(.on)
-        applyMode()
-        if !awake.hold() { NSLog("Latch: couldn't hold every keep-awake assertion; retrying every 30 s") }
         cancelWatchdog = scheduler.repeating(LockTiming.watchdogInterval) { [weak self] in self?.watchdogTick() }
         cancelActivity = scheduler.repeating(LockTiming.userActivityInterval) { [weak self] in
             guard let self, self.desktop.isActive else { return }
             self.awake.nudge()
         }
-        showIfBlocking(Strings.lockedNotice)
+        // Read the tap back from the system before saying anything, by the same path as every return;
+        // if it never reads back whole, "Latch didn't lock".
+        verifyBlocking(failure: .notCovered, announce: true)
     }
 
     private func showPrompt(_ attempt: Int) {
         routing = .none
+        promptPID = nil
         promptWindow = nil
         promptDeadline = env.monotonic() + LockTiming.promptTimeout
         locator.promptStarted()
@@ -481,10 +541,12 @@ final class LockController {
         cancelRouting?(); cancelRouting = nil
         cancelPromptTimeout?(); cancelPromptTimeout = nil
         routing = .none
+        promptPID = nil
         promptWindow = nil
     }
 
     private func release(_ reason: UnlockReason) {
+        stopVerifying()
         endPrompt()
         auth.cancel()
         cancelWatchdog?(); cancelWatchdog = nil

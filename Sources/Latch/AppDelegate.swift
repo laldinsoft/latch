@@ -63,7 +63,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             exit(0)
         case .failed(let error):
             // Can't tell; run rather than never run, and say so.
-            NSLog("Latch: couldn't take the single-copy lock (errno %d); running anyway", error)
+            NSLog("Latch: couldn't take the single-copy lock (errno %d); checking the running apps", error)
+        }
+        // The lock file can be replaced or unreadable, so the running apps are checked too.
+        if InstanceLock.olderCopyRunning() {
+            NSLog("Latch: another copy of Latch is already running; this one quits")
+            exit(0)
         }
 
         // A logout, `kill` or Ctrl-C lets go of the input, from a background queue so a busy main

@@ -33,7 +33,7 @@ final class TapContextTests: XCTestCase {
     }
 
     private func routed(validFor ns: UInt64 = 60_000_000_000) -> PromptRouting {
-        PromptRouting(window: prompt, pid: 50, validUntil: clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + ns)
+        PromptRouting(window: prompt, pid: 50, windowNumber: 81, validUntil: clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + ns)
     }
 
     func testLockedDropsHardwareAndPassesSoftware() {
@@ -85,49 +85,65 @@ final class TapContextTests: XCTestCase {
 
     // MARK: The prompt (QA L3, round 2)
 
-    /// Stands in for the window list at the moment of a click.
-    private final class Owner: @unchecked Sendable { var pid: Int32? ; init(_ pid: Int32?) { self.pid = pid } }
+    /// Stands in for the window list at the moment of a click: the number of the window under it.
+    private final class Under: @unchecked Sendable { var window: Int? ; init(_ window: Int?) { self.window = window } }
 
     /// Round 2, `testRouteAtCallback`: Return and a click passed 100 ms after a sample even with the
     /// prompt gone. Now Return never passes, and a click passes only if the window under the pointer
-    /// belongs to the prompt's process at that moment.
+    /// is the prompt's own window at that moment (round 3: not just its process's).
     func testAClickIsCheckedAgainstTheWindowUnderThePointerNow() {
-        let owner = Owner(50)
-        let c = TapContext(windowOwnerAt: { _ in owner.pid })
+        let under = Under(81)
+        let c = TapContext(windowAt: { _ in under.window })
         c.apply(.prompt, routed())
         c.beat()
         XCTAssertFalse(passes(c, key(36)), "Return: keys reach the prompt only through its own secure input")
         XCTAssertTrue(admits(c, .leftMouseDown, at: centre))
         XCTAssertTrue(admits(c, .leftMouseUp, at: centre))
-        owner.pid = 99   // the prompt went away; another app's window is there now
+        under.window = 99   // the prompt went away; another app's window is there now
         XCTAssertFalse(admits(c, .leftMouseDown, at: centre))
-        owner.pid = nil
+        under.window = 80   // the same process's older window (QA L3, round 3)
+        XCTAssertFalse(admits(c, .leftMouseDown, at: centre))
+        under.window = nil
         XCTAssertFalse(admits(c, .leftMouseDown, at: centre))
     }
 
+    /// QA round 3, `testSameProcessOldWindowAndModifiedClicks`: Shift- and Option-clicks passed. Now a
+    /// click with any modifier is dropped.
+    func testAClickWithAModifierIsDropped() {
+        let c = TapContext(windowAt: { _ in 81 })
+        c.apply(.prompt, routed())
+        c.beat()
+        for flags: CGEventFlags in [.maskShift, .maskAlternate, .maskControl, .maskCommand, [.maskShift, .maskAlternate]] {
+            let e = mouse(.leftMouseDown, at: centre)
+            e.flags = flags
+            XCTAssertFalse(withExtendedLifetime(e) { c.handle(.leftMouseDown, e) != nil }, "\(flags)")
+        }
+        XCTAssertTrue(admits(c, .leftMouseDown, at: centre), "a plain click still works")
+    }
+
     func testOnlyAPressLetInIsCompleted() {
-        let owner = Owner(99)
-        let c = TapContext(windowOwnerAt: { _ in owner.pid })
+        let under = Under(99)
+        let c = TapContext(windowAt: { _ in under.window })
         c.apply(.prompt, routed())
         c.beat()
         XCTAssertFalse(admits(c, .leftMouseDown, at: centre))
         XCTAssertFalse(admits(c, .leftMouseDragged, at: centre), "a refused press doesn't drag")
         XCTAssertFalse(admits(c, .leftMouseUp, at: centre))
-        owner.pid = 50
+        under.window = 81
         XCTAssertTrue(admits(c, .leftMouseDown, at: centre))
         XCTAssertTrue(admits(c, .leftMouseUp, at: CGPoint(x: 5, y: 5)), "released outside: still completes")
         XCTAssertFalse(admits(c, .leftMouseUp, at: centre), "only once")
     }
 
     func testAStaleRouteAdmitsNoClick() {
-        let c = TapContext(windowOwnerAt: { _ in 50 })
-        c.apply(.prompt, PromptRouting(window: prompt, pid: 50, validUntil: clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - 1))
+        let c = TapContext(windowAt: { _ in 81 })
+        c.apply(.prompt, PromptRouting(window: prompt, pid: 50, windowNumber: 81, validUntil: clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - 1))
         c.beat()
         XCTAssertFalse(admits(c, .leftMouseDown, at: centre))
     }
 
     func testRightClicksNeverReachThePrompt() {
-        let c = TapContext(windowOwnerAt: { _ in 50 })
+        let c = TapContext(windowAt: { _ in 81 })
         c.apply(.prompt, routed())
         c.beat()
         let right = CGEvent(mouseEventSource: nil, mouseType: .rightMouseDown, mouseCursorPosition: centre, mouseButton: .right)!

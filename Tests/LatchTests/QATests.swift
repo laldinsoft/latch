@@ -211,25 +211,37 @@ final class QATests: XCTestCase {
         XCTAssertFalse(r.input.clickUnlocks)
     }
 
-    /// Round 2, `testPromptHidesSecureWarning`: another app's secure input while the prompt was up
-    /// went unreported. It is reported as soon as the prompt ends.
-    func testSecureInputDuringAPromptIsReportedWhenItEnds() {
+    /// Round 2, `testPromptHidesSecureWarning`, and round 3, `testDifferentOwnerDuringPrompt`: another
+    /// app's secure input while the prompt is up went unreported for up to 59 s. It is reported at the
+    /// next tick, and stays after the prompt ends; no "Locked" meanwhile.
+    func testSecureInputDuringAPromptIsReportedAtOnce() {
         let r = Rig()
         r.engage(prompt: true)
         r.system.secure = .on(owner: "other", isPrompt: false)
-        for _ in 1...5 { r.advance(1); r.lock.watchdogTick() }
-        XCTAssertNil(r.notice.warning, "the prompt's own field may hold secure input; no warning over it")
-        r.auth.answer(.cancelled)
-        r.lock.watchdogTick()
+        r.advance(1); r.lock.watchdogTick()
         XCTAssertEqual(r.notice.warning, Strings.typingLeaksNotice("other"))
+        XCTAssertEqual(MenuBarController.statusLine(r.lock.protection), Strings.typingLeaksLine("other"))
+        let shown = r.notice.shown.count
+        r.auth.answer(.cancelled)
+        XCTAssertEqual(r.notice.shown.count, shown, "no Locked message")
+        XCTAssertEqual(r.notice.warning, Strings.typingLeaksNotice("other"))
+        XCTAssertTrue(r.input.clickUnlocks)
     }
 
+    /// The exception is only for Latch's own prompt, found on screen, showing now (QA L4, round 3).
     func testThePromptsOwnSecureInputIsntALeak() {
         let r = Rig()
-        r.engage()
-        r.system.secure = .on(owner: "coreautha", isPrompt: true)
-        r.lock.watchdogTick()
+        r.engage(prompt: true)
+        r.locator.current = PromptRouting(window: CGRect(x: 898, y: 298, width: 260, height: 317), pid: 7, windowNumber: 81)
+        r.lock.routingTick()
+        r.system.secure = .on(owner: "coreautha", isPrompt: true, pid: 7)
+        r.advance(1); r.lock.watchdogTick()
         XCTAssertEqual(r.lock.protection, .on)
+        XCTAssertNil(r.notice.warning)
+        // Another authentication process holding it during our prompt isn't ours.
+        r.system.secure = .on(owner: "SecurityAgent", isPrompt: true, pid: 8)
+        r.advance(1); r.lock.watchdogTick()
+        XCTAssertEqual(r.lock.protection, .typingLeaks(owner: "SecurityAgent"))
     }
 
     // MARK: W1 · power, and cleanup

@@ -15,7 +15,7 @@ final class SystemState: SystemStateReading {
         guard let pid = Self.secureInputOwnerPID() else { return .on(owner: nil, isPrompt: false) }
         let path = SystemPromptLocator.path(of: pid)
         let name = NSRunningApplication(processIdentifier: pid)?.localizedName ?? path.map { ($0 as NSString).lastPathComponent }
-        return .on(owner: name, isPrompt: path.map(PromptProcess.isAuthenticationUI(executablePath:)) ?? false)
+        return .on(owner: name, isPrompt: path.map(PromptProcess.isAuthenticationUI(executablePath:)) ?? false, pid: pid)
     }
 
     /// A fresh reading. `kCGSessionOnConsoleKey` is documented (CGSession.h); `CGSSessionScreenIsLocked`
