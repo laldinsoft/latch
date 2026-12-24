@@ -197,6 +197,8 @@ final class LockController {
         case .active: break
         case .screenLocked: blockers.append(.desktopNotConfirmed("the Mac's lock screen is up"))
         case .away: blockers.append(.desktopNotConfirmed("another user has the screen"))
+        // A spell that never ended (a missed "unlocked" notice): the alert says how to clear it.
+        case .unknown(let why) where tracker.inSpell: blockers.append(.desktopUnknown(why))
         case .unknown(let why): blockers.append(.desktopNotConfirmed(why))
         }
         return blockers
@@ -431,16 +433,21 @@ final class LockController {
         if machine.isPrompting {
             if !leaking {
                 unmatchedLookups = 0
-            } else if protection == .on {
+            } else {
                 if atLookup { unmatchedLookups += 1 }
                 guard unmatchedLookups >= 2 else { return }
             }
         }
         if leaking {
-            guard protection != .typingLeaks(owner: owner) else { return }
+            guard protection != .typingLeaks(owner: owner) else {
+                // The same holder as before the prompt, whose warning the prompt hid: it comes back at
+                // the second unmatched lookup (QA round 5), once.
+                if machine.isPrompting, atLookup, unmatchedLookups == 2 { notice.showWarning(leakWarning(owner)) }
+                return
+            }
             NSLog("Latch: secure input is on while locked (%@): its keystrokes bypass the lock", owner ?? "unknown app")
             setProtection(.typingLeaks(owner: owner))
-            notice.showWarning(Strings.typingLeaksNotice(owner))
+            notice.showWarning(leakWarning(owner))
             applyMode()
         } else if case .typingLeaks = protection {
             notice.clearWarning()
@@ -519,8 +526,9 @@ final class LockController {
 
     private func engage() {
         guard input.start() else {
-            // No tap, so nothing was ever blocked.
-            perform(machine.handle(.mustRelease(.tapLost)))
+            // No tap, so nothing was ever blocked: "Latch didn't lock", not "stopped locking".
+            lastCoverage = Coverage(keyboard: false, mouse: false)
+            perform(machine.handle(.mustRelease(.notCovered)))
             return
         }
         generation += 1
@@ -572,6 +580,12 @@ final class LockController {
         notice.clearWarning()
         setProtection(.off)
         onReleased?(reason)
+    }
+
+    /// The secure-input warning. While a prompt is up a click can't open another, so the warning doesn't
+    /// say "click to unlock" then (QA, 0.1.0); it does again once the prompt has closed.
+    private func leakWarning(_ owner: String?) -> String {
+        machine.isPrompting ? Strings.typingLeaksLine(owner) : Strings.typingLeaksNotice(owner)
     }
 
     /// The prompt hid the warning; if it still applies, it comes back.

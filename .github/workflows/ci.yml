@@ -7,7 +7,8 @@ on:
 
 jobs:
   test-and-build:
-    runs-on: macos-15
+    # The same runner as the Release workflow, so CI tests what a release is built with.
+    runs-on: macos-26
     steps:
       - uses: actions/checkout@v7
       - name: Check shell syntax
@@ -17,6 +18,12 @@ jobs:
         run: swift test
       - name: Build universal app
         run: ./scripts/build.sh
+      - name: Check it still runs on Intel and Apple Silicon
+        # One architecture at a time: newer Xcode's lipo takes exactly one per call.
+        run: |
+          for arch in arm64 x86_64; do
+            lipo dist/Latch.app/Contents/MacOS/Latch -verify_arch "$arch"
+          done
       - name: The release build has no --lock-for
         run: |
           if grep -q -a -- "--lock-for" dist/Latch.app/Contents/MacOS/Latch; then

@@ -28,8 +28,8 @@ public enum UnlockReason: Equatable, Sendable {
     case quitting
     /// Debug builds only: the `--lock-for` time ran out.
     case debugDeadline
-    /// When locking, the tap didn't report listening for keys and the mouse. Nothing was ever said to
-    /// be locked.
+    /// When locking, the tap couldn't be started, or didn't report listening for keys and the mouse.
+    /// Nothing was ever said to be locked.
     case notCovered
 }
 
@@ -44,6 +44,9 @@ public enum LockBlocker: Equatable, Sendable {
     case secureInput(owner: String?)
     /// Latch can't confirm that this session's desktop is the one on screen.
     case desktopNotConfirmed(String)
+    /// A lock-screen spell that never ended: macOS said the screen locked, or another session took it,
+    /// and Latch hasn't seen it come back. Locking and unlocking with macOS clears it.
+    case desktopUnknown(String)
 }
 
 /// How a prompt ended, as LocalAuthentication reported it.

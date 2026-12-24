@@ -1,7 +1,7 @@
 # Releasing Latch
 
-> There is no GitHub repository for Latch yet. Everything below assumes
-> `github.com/laldinsoft/latch` exists, with the secrets set.
+The repository is `github.com/laldinsoft/latch`; the Release workflow needs the
+five secrets below.
 
 A release is a notarized `Latch.dmg` attached to a GitHub Release. Downloads
 link to `releases/latest/download/Latch.dmg`, so publishing a release is all it
@@ -14,9 +14,11 @@ Trading Clock use.
 ## Publishing a release
 
 1. Bump `CFBundleShortVersionString` and `CFBundleVersion` in
-   `Resources/Info.plist`.
+   `Resources/Info.plist`. 0.1.0 is build 1, as Trading Clock's first release was.
 2. In `CHANGELOG.md`, rename `## Unreleased` to `## X.Y.Z — YYYY-MM-DD`. That
-   section becomes the release notes.
+   section, up to the next `## ` heading, becomes the release notes. (0.1.0's
+   section is already in place, dated 2026-12-24; change the date if it ships
+   later.)
 3. Commit, then tag and push:
 
    ```sh

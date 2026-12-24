@@ -94,10 +94,12 @@ final class FakeNotice: LockNoticing {
     private(set) var shown: [String] = []
     private(set) var warning: String?
     private(set) var hides = 0
+    /// As `LockedNotice`: `hide()` takes the panel down, a warning included, without clearing it.
+    private(set) var warningOnScreen = false
     func show(_ text: String) { shown.append(text) }
-    func showWarning(_ text: String) { warning = text }
-    func clearWarning() { warning = nil }
-    func hide() { hides += 1 }
+    func showWarning(_ text: String) { warning = text; warningOnScreen = true }
+    func clearWarning() { warning = nil; warningOnScreen = false }
+    func hide() { hides += 1; warningOnScreen = false }
 }
 
 @MainActor
@@ -223,8 +225,19 @@ final class LockControllerTests: XCTestCase {
     func testATapThatWontStartUnlocksAtOnce() {
         r.input.startSucceeds = false
         r.lock.lock()
-        XCTAssertEqual(r.released, [.tapLost])
+        // Nothing was ever locked: the "Latch didn't lock" alert, not "Latch stopped locking" (writer's note).
+        XCTAssertEqual(r.released, [.notCovered])
+        XCTAssertEqual(r.lock.lastCoverage, Coverage(keyboard: false, mouse: false))
         XCTAssertEqual(r.awake.holds, 0)
+        XCTAssertTrue(r.notice.shown.isEmpty)
+    }
+
+    /// The writer's note: the menu's locked line says "Locked" only for a confirmed block.
+    func testOnlyAConfirmedBlockIsLockedInTheMenu() {
+        for p: Protection in [.off, .verifying, .paused(.screenLocked), .paused(.away), .paused(.unknown("x")), .typingLeaks(owner: nil)] {
+            XCTAssertNotEqual(MenuBarController.statusLine(p), Strings.lockedLine, "\(p)")
+        }
+        XCTAssertEqual(MenuBarController.statusLine(.on), Strings.lockedLine)
     }
 
     // MARK: The tap, read back (QA L4, round 2)

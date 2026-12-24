@@ -94,7 +94,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         lockItem.title = shortcutAvailable ? Strings.lockItem(shortcut) : Strings.lockItemNoShortcut
         login.state = loginEnabled ? .on : (loginNeedsApproval ? .mixed : .off)
         login.title = loginNeedsApproval ? Strings.launchAtLoginApproval : Strings.launchAtLogin
-        updateStatus.title = status
+        Self.setLine(updateStatus, status)
         autoCheck.state = check ? .on : .off
         autoInstall.state = install ? .on : .off
         autoInstall.isEnabled = check
@@ -112,15 +112,58 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     func shortcutUnavailable() {
         shortcutAvailable = false
         lockItem.title = Strings.lockItemNoShortcut
-        hint.title = Strings.shortcutTaken(shortcut)
+        Self.setLine(hint, Strings.shortcutTaken(shortcut))
         item.button?.toolTip = Strings.tooltipNoShortcut
+    }
+
+    /// The widest a greyed line may be before it wraps: a menu item never wraps by itself, so a long
+    /// update failure or a path would run past the edge of a small screen.
+    static let lineWidth: CGFloat = 560
+
+    /// Sets a greyed, informational line: as it is if it fits `lineWidth`, otherwise broken into lines
+    /// where AppKit would wrap it (between words, or inside a word too long for a line).
+    static func setLine(_ item: NSMenuItem, _ text: String) {
+        let lines = wrap(text, width: lineWidth)
+        if lines.count == 1 {
+            item.attributedTitle = nil
+            item.title = text
+        } else {
+            item.title = text
+            item.attributedTitle = NSAttributedString(string: lines.joined(separator: "\n"), attributes: [
+                .font: NSFont.menuFont(ofSize: 0), .foregroundColor: NSColor.disabledControlTextColor,
+            ])
+        }
+    }
+
+    /// `text` in lines no wider than `width` in the menu font, laid out by AppKit: every character is kept,
+    /// in order (QA, 0.1.0: a path loses nothing), so the lines joined again are `text`.
+    static func wrap(_ text: String, width: CGFloat) -> [String] {
+        let font = NSFont.menuFont(ofSize: 0)
+        guard (text as NSString).size(withAttributes: [.font: font]).width > width else { return [text] }
+        let storage = NSTextStorage(string: text, attributes: [.font: font])
+        let layout = NSLayoutManager()
+        let container = NSTextContainer(size: NSSize(width: width, height: .greatestFiniteMagnitude))
+        container.lineFragmentPadding = 0
+        layout.addTextContainer(container)
+        storage.addLayoutManager(layout)
+        var lines: [String] = []
+        var glyph = 0
+        let ns = text as NSString
+        while glyph < layout.numberOfGlyphs {
+            var range = NSRange()
+            layout.lineFragmentRect(forGlyphAt: glyph, effectiveRange: &range)
+            lines.append(ns.substring(with: layout.characterRange(forGlyphRange: range, actualGlyphRange: nil)))
+            glyph = NSMaxRange(range)
+        }
+        return lines.isEmpty ? [text] : lines
     }
 
     /// What the locked menu's first line says: only "Locked" when it is.
     static func statusLine(_ protection: Protection) -> String {
         switch protection {
-        case .on, .off: return Strings.lockedLine
-        case .verifying: return Strings.verifyingLine
+        case .on: return Strings.lockedLine
+        // `.off` shouldn't occur while locked; if it does, it isn't confirmed, so it isn't "Locked".
+        case .off, .verifying: return Strings.verifyingLine
         case .paused(.screenLocked): return Strings.pausedLockScreenLine
         case .paused(.away): return Strings.pausedAwayLine
         case .paused: return Strings.pausedUnknownLine
@@ -132,7 +175,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         for i in [lockItem, hint, access, accessNote, login, updates, installUpdate, about, quit] { i.isHidden = locked }
         separators.last?.isHidden = locked
         lockedLine.isHidden = !locked
-        lockedLine.title = Self.statusLine(protection)
+        Self.setLine(lockedLine, Self.statusLine(protection))
         unlockItem.isHidden = !locked
         // While Latch can't tell whether the desktop is back, choosing this says it is.
         if case .paused(.unknown) = protection { blockAgainItem.isHidden = !locked } else { blockAgainItem.isHidden = true }

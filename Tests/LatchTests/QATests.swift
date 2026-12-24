@@ -219,7 +219,7 @@ final class QATests: XCTestCase {
         r.engage(prompt: true)
         r.system.secure = .on(owner: "other", isPrompt: false)
         for _ in 0..<2 { r.advance(0.2); r.lock.routingTick() }   // the lookup, and one more
-        XCTAssertEqual(r.notice.warning, Strings.typingLeaksNotice("other"))
+        XCTAssertEqual(r.notice.warning, Strings.typingLeaksLine("other"), "no 'click to unlock' while the prompt is up")
         XCTAssertEqual(MenuBarController.statusLine(r.lock.protection), Strings.typingLeaksLine("other"))
         let shown = r.notice.shown.count
         r.auth.answer(.cancelled)
