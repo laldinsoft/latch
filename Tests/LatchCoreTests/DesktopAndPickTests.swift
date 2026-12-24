@@ -88,7 +88,9 @@ final class DesktopAndPickTests: XCTestCase {
         let both = DesktopReading(onConsole: true, screenLockKey: true, loginWindowFront: true)
         for s in 0..<10 { XCTAssertEqual(t.read(both, at: TimeInterval(s)), .screenLocked) }
         XCTAssertTrue(t.loginWindowSeen && t.otherSignSeen)
-        for s in stride(from: 11.0, through: 41, by: 1) {
+        // The grace runs from the latest sign (9 s), so "can't tell" from 14 s (QA, 0.1.0).
+        XCTAssertEqual(t.read(desk, at: 11), .screenLocked)
+        for s in stride(from: 15.0, through: 41, by: 1) {
             guard case .unknown = t.read(desk, at: s) else { return XCTFail("\(s) s: \(t.state)") }
         }
         t.screenUnlockedNotice()

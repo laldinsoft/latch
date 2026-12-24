@@ -120,8 +120,8 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     /// update failure or a path would run past the edge of a small screen.
     static let lineWidth: CGFloat = 560
 
-    /// Sets a greyed, informational line: as it is if it fits `lineWidth`, otherwise broken into lines at
-    /// its " · " separators, then at spaces.
+    /// Sets a greyed, informational line: as it is if it fits `lineWidth`, otherwise broken into lines
+    /// where AppKit would wrap it (between words, or inside a word too long for a line).
     static func setLine(_ item: NSMenuItem, _ text: String) {
         let lines = wrap(text, width: lineWidth)
         if lines.count == 1 {
@@ -135,21 +135,27 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         }
     }
 
-    /// `text` in lines no wider than `width` in the menu font. A single word wider than that keeps its line.
+    /// `text` in lines no wider than `width` in the menu font, laid out by AppKit: every character is kept,
+    /// in order (QA, 0.1.0: a path loses nothing), so the lines joined again are `text`.
     static func wrap(_ text: String, width: CGFloat) -> [String] {
         let font = NSFont.menuFont(ofSize: 0)
-        func fits(_ s: String) -> Bool { (s as NSString).size(withAttributes: [.font: font]).width <= width }
-        guard !fits(text) else { return [text] }
+        guard (text as NSString).size(withAttributes: [.font: font]).width > width else { return [text] }
+        let storage = NSTextStorage(string: text, attributes: [.font: font])
+        let layout = NSLayoutManager()
+        let container = NSTextContainer(size: NSSize(width: width, height: .greatestFiniteMagnitude))
+        container.lineFragmentPadding = 0
+        layout.addTextContainer(container)
+        storage.addLayoutManager(layout)
         var lines: [String] = []
-        for part in text.components(separatedBy: " · ") {
-            var line = ""
-            for word in part.split(separator: " ").map(String.init) {
-                let next = line.isEmpty ? word : line + " " + word
-                if fits(next) || line.isEmpty { line = next } else { lines.append(line); line = word }
-            }
-            if !line.isEmpty { lines.append(line) }
+        var glyph = 0
+        let ns = text as NSString
+        while glyph < layout.numberOfGlyphs {
+            var range = NSRange()
+            layout.lineFragmentRect(forGlyphAt: glyph, effectiveRange: &range)
+            lines.append(ns.substring(with: layout.characterRange(forGlyphRange: range, actualGlyphRange: nil)))
+            glyph = NSMaxRange(range)
         }
-        return lines
+        return lines.isEmpty ? [text] : lines
     }
 
     /// What the locked menu's first line says: only "Locked" when it is.

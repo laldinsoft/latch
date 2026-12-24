@@ -45,9 +45,14 @@ public struct DesktopTracker: Equatable, Sendable {
     /// A sign other than `loginwindow` was seen during this spell: the lock-screen key, a "locked"
     /// notice, or another session. Then only a notification or Block Again ends it.
     public private(set) var otherSignSeen = false
+    /// When the latest sign of a lock screen or a session change came: a "locked" notice, a session
+    /// notice, the key, `loginwindow` in front, another session, or an unreadable session. Every new
+    /// one restarts the grace, inside a spell too (QA, 0.1.0).
+    public private(set) var lastSignAt: TimeInterval?
     private var resignedAt: TimeInterval?
 
-    /// How long a fresh sign of the lock screen counts as "locked" before it becomes "can't tell".
+    /// How long a fresh sign of the lock screen counts as "locked" before it becomes "can't tell", and
+    /// how long after any sign a lock request can't stand for the desktop.
     public static let grace: TimeInterval = 5
 
     public init() {}
@@ -57,11 +62,24 @@ public struct DesktopTracker: Equatable, Sendable {
     public mutating func screenLockedNotice(at now: TimeInterval) {
         startSpell(now)
         otherSignSeen = true
+        lastSignAt = now
     }
 
     public mutating func screenUnlockedNotice() { endSpell() }
 
+    /// A lock asked for from the menu or the shortcut, while not locked, ends a lingering spell only if
+    /// both hold (QA, 0.1.0): no sign in the last `grace` seconds, and `r`, read just now, is clearly this
+    /// desktop (this session on the console, no lock key, a known front app that isn't `loginwindow`).
+    /// Anything unreadable or unknown leaves the spell, and the request is refused as before.
+    public mutating func confirmByRequest(_ r: DesktopReading, at now: TimeInterval) -> Bool {
+        guard inSpell, let last = lastSignAt, now - last > Self.grace,
+              r.onConsole == true, !r.screenLockKey, r.loginWindowFront == false else { return false }
+        confirmDesktop()
+        return true
+    }
+
     public mutating func sessionNotice(active: Bool, at now: TimeInterval) {
+        lastSignAt = now
         if active {
             // Becoming active again follows the login window's own check.
             resignedAt = nil
@@ -89,13 +107,17 @@ public struct DesktopTracker: Equatable, Sendable {
     private mutating func evaluate(_ r: DesktopReading, _ now: TimeInterval) -> DesktopState {
         // Every sign is recorded before anything else can return, so none is lost when another reading
         // is unreadable (QA L1, rounds 3 and 4).
-        if r.screenLockKey { startSpell(now); otherSignSeen = true }
-        if r.loginWindowFront == true { startSpell(now); loginWindowSeen = true }
-        guard let onConsole = r.onConsole else { return .unknown("macOS didn't say whether this session has the screen") }
-        if !onConsole { startSpell(now); otherSignSeen = true; return .away }
+        if r.screenLockKey { startSpell(now); otherSignSeen = true; lastSignAt = now }
+        if r.loginWindowFront == true { startSpell(now); loginWindowSeen = true; lastSignAt = now }
+        guard let onConsole = r.onConsole else {
+            lastSignAt = now
+            return .unknown("macOS didn't say whether this session has the screen")
+        }
+        if !onConsole { startSpell(now); otherSignSeen = true; lastSignAt = now; return .away }
         if let at = resignedAt, now - at < Self.grace { return .away }
         if r.screenLockKey || r.loginWindowFront == true { return .screenLocked }
-        guard let since = spellSince else { return .active }
+        guard let spell = spellSince else { return .active }
+        let since = max(spell, lastSignAt ?? spell)
         // In a spell: only positive evidence ends it. An unknown front app is not evidence, and
         // `loginwindow` leaving is evidence only when it was the only sign.
         if loginWindowSeen, !otherSignSeen, r.loginWindowFront == false {

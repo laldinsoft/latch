@@ -76,7 +76,7 @@ final class PreReleaseTests: XCTestCase {
         XCTAssertFalse(r.notice.warningOnScreen, "one lookup's wait")
         r.advance(0.2); r.lock.routingTick()
         XCTAssertTrue(r.notice.warningOnScreen, "back at the second")
-        XCTAssertEqual(r.notice.warning, Strings.typingLeaksNotice("Terminal"))
+        XCTAssertEqual(r.notice.warning, Strings.typingLeaksLine("Terminal"), "without 'click to unlock' during the prompt")
         XCTAssertEqual(r.lock.protection, .typingLeaks(owner: "Terminal"))
         for _ in 0..<20 { r.advance(0.2); r.lock.routingTick() }
         XCTAssertTrue(r.notice.warningOnScreen)

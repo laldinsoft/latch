@@ -29,7 +29,7 @@ and someone nearby (a colleague, a child, a cat) might touch it.
 - **Says "Locked" only when it is.** Latch checks with macOS that its block is on before it says
   so. If it can't confirm the block, it doesn't lock, or it ends the lock and tells you.
 - **Stays out of the way.** No window, no Dock icon, no account, no telemetry. It goes online only
-  to check for updates.
+  to check for and download updates.
 
 ## What Latch is not
 
@@ -43,13 +43,14 @@ Read this before you rely on it.
   repost your keys get past it too, Esc included.
 - **The power button and the lid still work.** Holding the power button turns the Mac off. Closing
   the lid, or choosing Sleep, puts it to sleep; if your Mac asks for a password after sleep, the
-  macOS lock screen comes first, and Latch blocks again once you're back.
+  macOS lock screen comes first, and Latch blocks again once macOS says you're back.
 - **It needs Accessibility access** to block input, and won't lock without it. If the access is
   turned off while Latch is locked, Latch lets go and quits.
 - **A password field in another app can let typing through.** macOS hides the keys typed into a
   password field (or into Terminal with Secure Keyboard Entry on) from every app, Latch included.
-  Latch won't lock while that is on. If it comes on after you lock, Latch says so on screen, keeps
-  blocking clicks, and a click opens the unlock prompt. More in [In detail](#in-detail).
+  Latch won't lock while that is on. If it comes on after you lock, typing reaches that app and Esc
+  can't reach Latch: Latch says so on screen, keeps blocking clicks, and a click opens the unlock
+  prompt. More in [In detail](#in-detail).
 
 ## Download
 
@@ -67,15 +68,18 @@ uninstall, quit Latch from its menu and move it to the Trash.
 
 ## Unlocking
 
-Press **Esc**. macOS shows its own prompt and offers whichever of Touch ID, Apple Watch or your
-password it can (after a restart, for example, it asks for the password). Only a yes from macOS
-unlocks.
+Press **Esc**. macOS should show its own prompt, offering whichever of Touch ID, Apple Watch or
+your password it can (after a restart, for example, it asks for the password). Latch checks before
+locking that macOS can ask, but it can't promise the prompt appears. macOS handles your answer;
+only a yes unlocks.
 
 - **Typing the password:** keys reach the prompt only through its password field. If what you type
-  doesn't show, click the field.
-- **Cancel, or no answer for a minute:** the prompt closes and the Mac stays locked. Press Esc to
-  try again.
-- **If the prompt fails to appear:** Latch stays locked, says so, and Esc tries again.
+  doesn't show, click the field. Type only into the prompt's own field, and stop if Latch says typing
+  isn't blocked.
+- **Cancel, or no answer for a minute:** the prompt closes, without a message, and the Mac stays
+  locked. Press Esc to try again.
+- **If the prompt fails to appear:** Latch stays locked, and Esc tries again. If macOS reports an
+  error, Latch says so; if no prompt ever shows, the attempt ends after a minute without one.
 
 ### If you can't get back in
 
@@ -111,8 +115,8 @@ the app and its version.
 
 **Nothing installs while Latch is locked.** Reopening Latch would let go of the keyboard and
 trackpad, so an update never installs, reopens Latch or shows a window while Latch is locked, while
-the unlock prompt is up, or just after you ask for a lock. Asking for a lock closes any update
-window.
+the unlock prompt is up, or just after you ask for a lock. Checking and downloading can still
+happen while it's locked. Asking for a lock closes any update window.
 
 - An automatic install waits until Latch has been unlocked for a minute, with no lock asked for in
   that minute, and until the latest check has succeeded and still offers that version.
@@ -143,31 +147,33 @@ back on if macOS turned it off, and reads back from macOS that the block is on a
 keyboard and the trackpad. It tries a few times within a second. If it still can't confirm the
 block, it doesn't lock, or the lock ends and it says so.
 
-**The macOS lock screen and other users.** Latch never blocks the macOS lock screen or another
-user's session. While either is on screen, Latch lets everything through and its menu says so. It
+**The macOS lock screen and other users.** Latch stops blocking when it sees the macOS lock screen
+or another user's session; it looks once a second, so for a moment it may still block keys and
+clicks there. While either is on screen, Latch lets everything through and its menu says so. It
 blocks again when macOS says the screen unlocked or your session is back, or when you choose
 **Block Again** from its menu. If it can't tell (for example, macOS said the screen locked but
 never said it unlocked), it keeps not blocking, says so on screen, and offers **Block Again**. If
-that happens while Latch isn't locked, locking works as usual: asking for a lock tells Latch your
-desktop is back, though it still won't lock while the macOS lock screen is showing.
+that happens while Latch isn't locked, asking for a lock tells Latch your desktop is back, but
+only if there has been no sign of a lock screen for a few seconds and the desktop reads clearly;
+otherwise Latch doesn't lock, and you can try again in a moment.
 
 **Secure input.** macOS hides the keystrokes of a focused password field, or of Terminal with
 Secure Keyboard Entry on, from every app, Latch included.
 - Latch won't lock while another app has secure input on; it names the app if macOS says which.
-- If an app turns it on after the lock, typing reaches that app. Latch says so on screen for as
-  long as it lasts, keeps blocking clicks, and lets a click (instead of Esc, which it can't see
-  then) open the unlock prompt. That includes another app's password dialog, even one drawn by
+- If an app turns it on after the lock, typing reaches that app, and Esc doesn't reach Latch. Latch
+  says so on screen for as long as it lasts, keeps blocking clicks, and lets a click (instead of
+  Esc) open the unlock prompt; while the prompt is up, the message leaves out the click. That includes another app's password dialog, even one drawn by
   macOS, and one that appears while Latch's own prompt is up.
 - While the prompt is up, Latch treats secure input as its prompt's only when it has found the
   prompt's one window and the input belongs to that window's process; otherwise the message comes
-  within half a second.
+  after two looks at the window, normally under half a second.
 - While the prompt's own password field has focus, system shortcuts such as Command–Tab may work
   until the prompt closes. Latch can't tell that field apart from another macOS password dialog
   drawn by the same system process at the same time.
 
 **Short gaps.** Latch looks up the prompt's window a few times a second, and the macOS lock screen
 once a second; between looks, things can change. A click passes only onto the prompt as it is at
-that moment, but in the first second of the macOS lock screen, clicks can still be blocked.
+that moment, but in the first second of the macOS lock screen, keys and clicks can still be blocked.
 
 **Keeping awake.** While it is blocking, Latch keeps the display from sleeping and tells macOS every
 30 seconds that you're active, to keep the screen saver away (Apple doesn't promise that part).

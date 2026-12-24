@@ -218,15 +218,9 @@ final class LockController {
             }
             return
         }
-        // Asked for from the menu or the shortcut, so the person is at this desktop: a lock-screen spell
-        // that only lingers because the "unlocked" notice was missed ends here, as Block Again ends it
-        // while locked (QA round 5). The live readings still decide: the key, `loginwindow` in front or
-        // another session seen now keep the refusal.
+        // Only read here, so any sign in this reading is recorded; nothing is confirmed until the
+        // request is acted on (QA, 0.1.0).
         refreshDesktop()
-        if case .unknown = desktop, tracker.inSpell {
-            tracker.confirmDesktop()
-            refreshDesktop()
-        }
         if env.isBusy() {
             guard pendingLock == nil else { return }
             NSLog("Latch: lock requested inside an alert or menu; waiting until it closes")
@@ -235,7 +229,22 @@ final class LockController {
             return
         }
         pendingLock = nil
+        confirmDesktopByRequest()
         perform(machine.handle(.lockRequested(blockers: preflight())))
+    }
+
+    /// A lock-screen spell that lingers because the "unlocked" notice was missed, while not locked: the
+    /// request stands for the desktop, as Block Again does while locked (QA round 5), but only with no
+    /// sign of a lock screen or a session change in the last 5 s and a clear reading now (QA, 0.1.0).
+    /// Otherwise the request is refused as before. Refusing once too often is fine; blocking a login
+    /// screen is not.
+    private func confirmDesktopByRequest() {
+        refreshDesktop()
+        guard tracker.inSpell else { return }
+        if tracker.confirmByRequest(system.reading(), at: env.monotonic()) {
+            NSLog("Latch: a lock asked for with a clear desktop ends a lingering lock-screen spell")
+            refreshDesktop()
+        }
     }
 
     private func retryPendingLock() {
@@ -252,6 +261,8 @@ final class LockController {
             return
         }
         pendingLock = nil
+        // Checked the same way as a direct request, now, when it is acted on.
+        confirmDesktopByRequest()
         perform(machine.handle(.lockRequested(blockers: preflight())))
     }
 
@@ -449,12 +460,12 @@ final class LockController {
             guard protection != .typingLeaks(owner: owner) else {
                 // The same holder as before the prompt, whose warning the prompt hid: it comes back at
                 // the second unmatched lookup (QA round 5), once.
-                if machine.isPrompting, atLookup, unmatchedLookups == 2 { notice.showWarning(Strings.typingLeaksNotice(owner)) }
+                if machine.isPrompting, atLookup, unmatchedLookups == 2 { notice.showWarning(leakWarning(owner)) }
                 return
             }
             NSLog("Latch: secure input is on while locked (%@): its keystrokes bypass the lock", owner ?? "unknown app")
             setProtection(.typingLeaks(owner: owner))
-            notice.showWarning(Strings.typingLeaksNotice(owner))
+            notice.showWarning(leakWarning(owner))
             applyMode()
         } else if case .typingLeaks = protection {
             notice.clearWarning()
@@ -587,6 +598,12 @@ final class LockController {
         notice.clearWarning()
         setProtection(.off)
         onReleased?(reason)
+    }
+
+    /// The secure-input warning. While a prompt is up a click can't open another, so the warning doesn't
+    /// say "click to unlock" then (QA, 0.1.0); it does again once the prompt has closed.
+    private func leakWarning(_ owner: String?) -> String {
+        machine.isPrompting ? Strings.typingLeaksLine(owner) : Strings.typingLeaksNotice(owner)
     }
 
     /// The prompt hid the warning; if it still applies, it comes back.
