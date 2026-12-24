@@ -12,23 +12,35 @@ public enum TapMode: Equatable, Sendable {
     case prompt
 }
 
-/// Where the unlock prompt is, looked up a few times a second while it shows.
+/// Where the unlock prompt is, looked up a few times a second while it shows. It names at most one
+/// window (QA L3): with none, two, or one with something in front of it, no click passes.
 public struct PromptRouting: Equatable, Sendable {
-    /// The prompt has the keyboard: it is the frontmost process, or it owns secure input
-    /// (its password field has focus).
+    /// The one prompt window has the keyboard: its process is frontmost, or owns secure input.
     public var keyboardToPrompt: Bool
-    /// The prompt's windows, in the same global coordinates as event locations
-    /// (origin at the top left of the main display).
-    public var windows: [CGRect]
+    /// The one prompt window, if it is unique and nothing is in front of it, in the same global
+    /// coordinates as event locations (origin at the top left of the main display).
+    public var window: CGRect?
+    /// Uptime (CLOCK_UPTIME_RAW, ns) after which this routing is stale and counts as `.none`.
+    public var validUntil: UInt64
 
-    public init(keyboardToPrompt: Bool = false, windows: [CGRect] = []) {
+    public init(keyboardToPrompt: Bool = false, window: CGRect? = nil, validUntil: UInt64 = .max) {
         self.keyboardToPrompt = keyboardToPrompt
-        self.windows = windows
+        self.window = window
+        self.validUntil = validUntil
     }
 
     public static let none = PromptRouting()
 
-    public func contains(_ point: CGPoint) -> Bool { windows.contains { $0.contains(point) } }
+    public var isEmpty: Bool { !keyboardToPrompt && window == nil }
+
+    public func contains(_ point: CGPoint) -> Bool { window?.contains(point) ?? false }
+
+    /// This routing, or `.none` once it is older than its validity.
+    public func current(atUptime now: UInt64) -> PromptRouting { now <= validUntil ? self : .none }
+
+    /// A sample is valid for two lookups' time: long enough to bridge one late tick, short enough
+    /// that a dismissed or moved prompt stops receiving input almost at once.
+    public static let lifetime: UInt64 = 2 * UInt64(LockTiming.routingInterval * 1_000_000_000)
 }
 
 /// One event as the tap sees it, reduced to what the decision needs.
@@ -106,8 +118,11 @@ public enum InputFilter {
     /// kVK_Function: the fn / Globe key, which opens the emoji picker or dictation.
     public static let functionKeyCode: UInt16 = 63
 
-    public static func decide(_ event: InputEvent, mode: TapMode, routing: PromptRouting = .none) -> InputDecision {
-        // Agents, automation, Screen Sharing: software input is never touched.
+    /// - Parameter clickUnlocks: while another app's secure input hides the keyboard from the tap
+    ///   (and so Esc), a physical click asks for the prompt instead.
+    public static func decide(_ event: InputEvent, mode: TapMode, routing: PromptRouting = .none,
+                              clickUnlocks: Bool = false) -> InputDecision {
+        // Software input is never touched: agents, automation, and anything a remapper reposts.
         guard event.isFromHardware else { return .pass }
         switch mode {
         case .passAll:
@@ -116,6 +131,8 @@ public enum InputFilter {
             switch event.kind {
             case .keyDown where event.keyCode == escapeKeyCode:
                 return event.isRepeat ? .drop : .escape
+            case .mouseDown where clickUnlocks:
+                return .escape
             case .keyDown where event.isRepeat:
                 return .drop
             case .keyDown, .mouseDown, .mouseMoved, .mouseDragged, .scroll, .systemDefined, .other:

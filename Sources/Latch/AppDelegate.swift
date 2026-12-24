@@ -7,12 +7,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let shortcut = Shortcut.standard
     private let shortcuts = GlobalShortcutManager()
     private let input = InputGuard()
+    private let instance = InstanceLock()
     private lazy var lock = LockController(input: input, auth: LocalAuthPrompt(), locator: SystemPromptLocator(),
-                                           awake: PowerAssertion(), notice: LockedNotice(), system: SystemState())
+                                           awake: PowerAssertion(), notice: LockedNotice(), system: SystemState(),
+                                           lockScreen: SystemLockScreen())
     private let updateSettings = UpdateSettings()
     private lazy var updater = Updater.live(settings: updateSettings, phase: { [unowned self] in lock.phase })
     private var menu: MenuBarController?
     private var signalSources: [DispatchSourceSignal] = []
+    private var shortcutAvailable = true
     private var debugTimer: DispatchSourceTimer?
 
     static var isDebugBuild: Bool {
@@ -29,13 +32,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         if CommandLine.arguments.contains("--probe") { probe(); return }
 
-        // A logout, `kill` or Ctrl-C lets go of the input before exiting. (A crash or SIGKILL takes
-        // the tap and the power assertions with the process.)
+        // One Latch at a time (QA D1): a second copy quits before it does anything.
+        guard instance.acquire() else {
+            NSLog("Latch: another copy of Latch is already running; this one quits")
+            exit(0)
+        }
+
+        // Debug builds: arm --lock-for before anything else can run, alerts included (QA D1).
+        #if DEBUG
+        let debugLock = armDebugDeadlineIfAsked()
+        #endif
+
+        // A logout, `kill` or Ctrl-C lets go of the input, from a background queue so a busy main
+        // thread can't hold it up. (A crash or SIGKILL takes the tap and the power assertions with
+        // the process.)
+        let input = self.input
         for sig in [SIGTERM, SIGINT, SIGHUP] {
             signal(sig, SIG_IGN)
-            let source = DispatchSource.makeSignalSource(signal: sig, queue: .main)
-            source.setEventHandler { [weak self] in
-                MainActor.assumeIsolated { self?.lock.quit() }
+            let source = DispatchSource.makeSignalSource(signal: sig, queue: .global(qos: .userInitiated))
+            source.setEventHandler {
+                input.forceOpen()
                 exit(0)
             }
             source.resume()
@@ -44,6 +60,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         lock.onPhaseChange = { [weak self] phase in
             NSLog("Latch: %@", String(describing: phase))
+            // Carbon never sees the shortcut's key-up while locked (QA S1).
+            self?.shortcuts.resetPressState()
+            self?.refreshMenu()
+        }
+        lock.onProtectionChange = { [weak self] protection in
+            NSLog("Latch: protection %@", String(describing: protection))
             self?.refreshMenu()
         }
         lock.onRefused = { [weak self] blockers in self?.explain(blockers) }
@@ -51,7 +73,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         let menu = MenuBarController(shortcut: shortcut, isDebugBuild: Self.isDebugBuild)
         menu.onLock = { [unowned self] in
-            // Let the menu finish closing first.
+            // Let the menu finish closing first; `lock` also waits for any menu or alert.
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { self.lock.lock() }
         }
         menu.onUnlock = { [unowned self] in lock.unlockChosen() }
@@ -63,7 +85,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         menu.onInstallUpdate = { [unowned self] in Task { await updater.installPending() } }
         menu.onAbout = { [unowned self] in
             NSApp.activate()
-            NSApp.orderFrontStandardAboutPanel(options: [.credits: NSAttributedString(string: Strings.aboutCredits(shortcut))])
+            let credits = Strings.aboutCredits(shortcutAvailable ? shortcut : nil)
+            NSApp.orderFrontStandardAboutPanel(options: [.credits: NSAttributedString(string: credits)])
         }
         menu.onQuit = { NSApp.terminate(nil) }
         menu.onOpenMenu = { [unowned self] in refreshMenu() }
@@ -74,22 +97,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             try shortcuts.install()
             try shortcuts.register(shortcut)
         } catch {
+            shortcutAvailable = false
             menu.shortcutUnavailable()
         }
 
         observeSystem()
         refreshMenu()
         updater.start()
-        explainLastStopIfNeeded()
+        // After launch, not during it; anything queued after this runs once the alert is closed.
+        DispatchQueue.main.async { [weak self] in self?.explainLastStopIfNeeded() }
 
         #if DEBUG
-        lockForDebugIfAsked()
+        if debugLock {
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.lock.lock()
+                if !self.lock.isEngaged { NSLog("Latch (debug): did not lock: %@", String(describing: self.lock.preflight())) }
+            }
+        }
         #endif
     }
 
     func applicationWillTerminate(_ notification: Notification) {
         lock.quit()
         updater.discardStaged()
+        instance.release()
     }
 
     // MARK: The system
@@ -113,15 +145,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         workspace.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.lock.routingTick() }
         }
-        // The macOS lock screen. Not documented names, so the watchdog also reads the session
-        // dictionary every second.
+        // The macOS lock screen. Not documented names, so the session dictionary is read too. Delivered
+        // immediately: by default a distributed notification waits while the app is inactive, which
+        // an accessory app nearly always is (review round 2).
         let distributed = DistributedNotificationCenter.default()
-        for (name, locked) in [("com.apple.screenIsLocked", true), ("com.apple.screenIsUnlocked", false)] {
-            distributed.addObserver(forName: Notification.Name(name), object: nil, queue: .main) { [weak self] _ in
-                MainActor.assumeIsolated { self?.lock.screen(locked: locked) }
-            }
-        }
+        distributed.addObserver(self, selector: #selector(screenDidLock), name: Notification.Name("com.apple.screenIsLocked"),
+                                object: nil, suspensionBehavior: .deliverImmediately)
+        distributed.addObserver(self, selector: #selector(screenDidUnlock), name: Notification.Name("com.apple.screenIsUnlocked"),
+                                object: nil, suspensionBehavior: .deliverImmediately)
     }
+
+    @objc private func screenDidLock(_ note: Notification) { lock.screen(locked: true) }
+    @objc private func screenDidUnlock(_ note: Notification) { lock.screen(locked: false) }
 
     // MARK: Outcomes
 
@@ -138,6 +173,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             alert.informativeText = Strings.refusedNoAuth(why)
         case .secureInput(let owner):
             alert.informativeText = Strings.refusedSecureInput(owner)
+        case .desktopNotConfirmed(let why):
+            alert.informativeText = Strings.refusedDesktop(why)
         }
         NSLog("Latch: lock refused: %@", String(describing: blockers))
         NSApp.activate()
@@ -153,13 +190,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             UserDefaults.standard.set(true, forKey: Self.stoppedKey)
             DispatchQueue.main.async { NSApp.terminate(nil) }
         case .tapLost:
-            let alert = NSAlert()
-            alert.messageText = Strings.tapLostTitle
-            alert.informativeText = Strings.tapLost
-            NSApp.activate()
-            alert.runModal()
+            inform(Strings.tapLostTitle, Strings.tapLost)
+        case .notCovered:
+            inform(Strings.notCoveredTitle, Strings.notCovered(lock.lastCoverage))
+        case .handedToLockScreen:
+            inform(Strings.handedOverTitle, Strings.handedOver)
         case .authenticated, .quitting, .debugDeadline:
             break
+        }
+    }
+
+    /// An alert, shown after the current work rather than inside it.
+    private func inform(_ title: String, _ text: String) {
+        DispatchQueue.main.async {
+            let alert = NSAlert()
+            alert.messageText = title
+            alert.informativeText = text
+            NSApp.activate()
+            alert.runModal()
         }
     }
 
@@ -177,10 +225,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func refreshMenu() {
         let installable = (updater.staged?.version ?? updater.pending?.version)?.description
-        menu?.update(phase: lock.phase, hasAccess: InputGuard.hasAccess, loginEnabled: LoginItemManager.isEnabled,
-                     loginNeedsApproval: LoginItemManager.needsApproval, updateStatus: updater.statusText,
-                     autoCheck: updateSettings.autoCheck, autoInstall: updateSettings.autoInstall,
-                     installable: installable, updaterBusy: updater.busy)
+        menu?.update(phase: lock.phase, protection: lock.protection, hasAccess: InputGuard.hasAccess,
+                     loginEnabled: LoginItemManager.isEnabled, loginNeedsApproval: LoginItemManager.needsApproval,
+                     updateStatus: updater.statusText, autoCheck: updateSettings.autoCheck,
+                     autoInstall: updateSettings.autoInstall, installable: installable, updaterBusy: updater.busy)
     }
 
     private func toggleLogin() {
@@ -211,7 +259,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             "accessibility: \(InputGuard.hasAccess ? "granted" : "not granted")",
             "unlock prompt: \(can ? "available" : "unavailable: \(error?.localizedDescription ?? "?")"), biometry: \(biometry)",
             "secure input: \(system.secureInput())",
-            "screen locked: \(system.screenIsLocked.map { "\($0)" } ?? "unknown"), session on console: \(system.sessionOnConsole)",
+            "session: \(system.session()) → desktop \(lock.desktop)",
             "screens: \(NSScreen.screens.count)",
             "would lock: \(blockers.isEmpty ? "yes" : "no: \(blockers)")"
         ]
@@ -225,46 +273,49 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     #if DEBUG
     /// `--lock-for <seconds>` (debug builds only): lock at launch; after that many seconds, let go
-    /// of the input and quit, whatever state Latch is in. Four layers, so no single stuck part
-    /// can keep the Mac locked:
-    /// 1. the tap's own callback passes every event once the deadline is reached;
-    /// 2. a timer on its own queue switches the tap off;
-    /// 3. the main thread then records the release and quits;
-    /// 4. if the main thread hasn't quit five seconds later, the process exits from that queue.
-    private func lockForDebugIfAsked() {
+    /// of the input and quit, whatever state Latch is in. Armed first thing at launch, before any
+    /// alert or lock control (QA D1). One timer on its own queue checks the monotonic clock (counting
+    /// sleep, immune to clock changes) four times a second, and does no I/O before it acts:
+    /// 1. the tap's own callback already passes every event once the deadline is reached;
+    /// 2. at the deadline the timer switches the tap off and asks the main thread to end the lock and quit;
+    /// 3. five seconds later, if the process is still alive, it exits from that queue.
+    /// Returns true if a lock was asked for.
+    private func armDebugDeadlineIfAsked() -> Bool {
         let seconds: Double
         switch DebugLockArgument.parse(CommandLine.arguments) {
-        case .absent: return
+        case .absent: return false
         case .invalid(let why):
             FileHandle.standardError.write(Data("Latch: \(why)\n".utf8))
             exit(2)
         case .seconds(let s): seconds = s
         }
+        let deadline = clock_gettime_nsec_np(CLOCK_MONOTONIC) + UInt64(seconds * 1_000_000_000)
+        let hardExit = deadline + 5_000_000_000
         let input = self.input
-        input.openAt(monotonicNanoseconds: clock_gettime_nsec_np(CLOCK_MONOTONIC) + UInt64(seconds * 1_000_000_000))
-        let queue = DispatchQueue(label: "Latch debug deadline")
-        let timer = DispatchSource.makeTimerSource(queue: queue)
-        timer.schedule(wallDeadline: .now() + seconds, leeway: .milliseconds(50))
+        input.openAt(monotonicNanoseconds: deadline)
+        let timer = DispatchSource.makeTimerSource(queue: DispatchQueue(label: "Latch debug deadline"))
+        var released = false
+        timer.schedule(deadline: .now() + 0.25, repeating: 0.25, leeway: .milliseconds(20))
         timer.setEventHandler { [weak self] in
+            let now = clock_gettime_nsec_np(CLOCK_MONOTONIC)
+            if now >= hardExit { _exit(0) }
+            guard now >= deadline, !released else { return }
+            released = true
             input.forceOpen()
-            FileHandle.standardError.write(Data("Latch: --lock-for time is up; input released, quitting.\n".utf8))
-            DispatchQueue.main.async {
-                MainActor.assumeIsolated { self?.lock.debugDeadline() }
+            MainRunLoop.perform {
+                NSLog("Latch: --lock-for time is up; input released, quitting")
+                self?.lock.debugDeadline()
                 exit(0)
             }
-            queue.asyncAfter(deadline: .now() + 5) { _exit(0) }
         }
         timer.resume()
         debugTimer = timer
         FileHandle.standardError.write(Data("""
-            Latch (debug): locking for \(Int(seconds)) s. Press Esc, then Touch ID or your password, to unlock earlier.
+            Latch (debug): locking for \(Int(seconds)) s. Press Esc, then use \(Strings.authMethods), to unlock earlier.
             After \(Int(seconds)) s Latch lets go of the input and quits, whatever state it is in.
 
             """.utf8))
-        lock.lock()
-        if !lock.isEngaged {
-            FileHandle.standardError.write(Data("Latch (debug): did not lock: \(lock.preflight())\n".utf8))
-        }
+        return true
     }
     #endif
 }

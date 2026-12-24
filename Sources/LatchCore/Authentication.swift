@@ -58,11 +58,60 @@ public enum PromptProcess {
             || path.contains("/LocalAuthenticationCore.framework/")
     }
 
-    /// A window of that process that could be the prompt: a dialog, not a full-screen layer. A window
-    /// covering half a screen or more is ignored, so clicks can't pass through it to the apps beneath.
+    /// A window of that process that could be the prompt: a dialog on one display, not a full-screen
+    /// layer. It is measured against the display holding its centre (QA L2: a small second display
+    /// must not disqualify a dialog on the main one). Off every display, or half a display or more: no.
+    /// `screens` are in the same top-left-origin global coordinates as `rect`.
     public static func isPlausibleWindow(_ rect: CGRect, screens: [CGRect]) -> Bool {
         guard rect.width >= 40, rect.height >= 40 else { return false }
-        let area = rect.width * rect.height
-        return !screens.contains { area >= 0.5 * $0.width * $0.height }
+        let centre = CGPoint(x: rect.midX, y: rect.midY)
+        guard let screen = screens.first(where: { $0.contains(centre) }) else { return false }
+        return rect.width * rect.height < 0.5 * screen.width * screen.height
+    }
+}
+
+/// One on-screen window, as the window list describes it.
+public struct WindowInfo: Equatable, Sendable {
+    public var number: Int
+    public var pid: Int32
+    public var bounds: CGRect
+    public var alpha: Double
+    /// Its process is the system's authentication interface (`PromptProcess`).
+    public var isPromptProcess: Bool
+
+    public init(number: Int, pid: Int32, bounds: CGRect, alpha: Double = 1, isPromptProcess: Bool) {
+        self.number = number; self.pid = pid; self.bounds = bounds; self.alpha = alpha; self.isPromptProcess = isPromptProcess
+    }
+}
+
+/// Which window, if any, is the prompt (QA L3). Exactly one plausible window of the prompt's process
+/// counts. Clicks go to it only if no other process's window is in front of it where they overlap.
+public enum PromptPick: Equatable, Sendable {
+    case none
+    /// More than one plausible prompt window: nothing passes.
+    case ambiguous(count: Int)
+    /// The prompt, and whether a window of another process is in front of part of it (then clicks don't pass).
+    case found(WindowInfo, occludedBy: WindowInfo?)
+
+    /// `windows` front to back, as the window list returns them.
+    public static func choose(_ windows: [WindowInfo], screens: [CGRect]) -> PromptPick {
+        let candidates = windows.indices.filter {
+            windows[$0].isPromptProcess && windows[$0].alpha > 0 && PromptProcess.isPlausibleWindow(windows[$0].bounds, screens: screens)
+        }
+        guard let index = candidates.first else { return .none }
+        guard candidates.count == 1 else { return .ambiguous(count: candidates.count) }
+        let prompt = windows[index]
+        let blocker = windows[..<index].first {
+            $0.pid != prompt.pid && $0.alpha > 0 && $0.bounds.intersects(prompt.bounds)
+        }
+        return .found(prompt, occludedBy: blocker)
+    }
+
+    /// The routing this pick allows. The keyboard goes to the prompt only if its own process is
+    /// frontmost or holds secure input; the click route only if nothing else is in front of it.
+    public func routing(frontmostPID: Int32?, secureInputPID: Int32?, validUntil: UInt64) -> PromptRouting {
+        guard case .found(let prompt, let blocker) = self else { return PromptRouting(validUntil: validUntil) }
+        let keyboard = frontmostPID == prompt.pid || secureInputPID == prompt.pid
+        return PromptRouting(keyboardToPrompt: keyboard, window: blocker == nil ? prompt.bounds : nil, validUntil: validUntil)
     }
 }

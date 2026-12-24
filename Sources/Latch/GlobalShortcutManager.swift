@@ -30,16 +30,25 @@ final class GlobalShortcutManager {
             // Carbon delivers this application event on the main thread.
             MainActor.assumeIsolated {
                 let manager = Unmanaged<GlobalShortcutManager>.fromOpaque(data).takeUnretainedValue()
-                if GetEventKind(event) == UInt32(kEventHotKeyReleased) {
-                    manager.down = false
-                } else if !manager.down {
-                    manager.down = true
-                    manager.onPress?()
-                }
+                manager.keyEvent(released: GetEventKind(event) == UInt32(kEventHotKeyReleased))
             }
             return noErr
         }, events.count, &events, pointer, &handler)
         guard status == noErr else { throw ShortcutError.install(status) }
+    }
+
+    /// The tap drops the shortcut's own key-up once the lock is on, so Carbon never sees the release
+    /// and the next press would be taken for a repeat (QA S1). Called whenever a lock starts or ends.
+    func resetPressState() { down = false }
+
+    /// A press counts once until its release; key repeat sends more presses.
+    func keyEvent(released: Bool) {
+        if released {
+            down = false
+        } else if !down {
+            down = true
+            onPress?()
+        }
     }
 
     func register(_ shortcut: Shortcut) throws {

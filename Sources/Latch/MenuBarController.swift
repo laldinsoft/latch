@@ -73,18 +73,18 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         }
         item.menu = menu
         item.button?.setAccessibilityLabel(Strings.appName)
-        show(locked: false)
+        show(locked: false, protection: .off)
     }
 
     func menuWillOpen(_ menu: NSMenu) { onOpenMenu?() }
 
     /// The whole menu for the current phase.
-    func update(phase: LockPhase, hasAccess: Bool, loginEnabled: Bool, loginNeedsApproval: Bool,
+    func update(phase: LockPhase, protection: Protection, hasAccess: Bool, loginEnabled: Bool, loginNeedsApproval: Bool,
                 updateStatus status: String, autoCheck check: Bool, autoInstall install: Bool, installable: String?,
                 updaterBusy: Bool) {
         let locked = phase != .unlocked
-        show(locked: locked)
-        unlockItem.isEnabled = phase == .locked
+        show(locked: locked, protection: protection)
+        unlockItem.isEnabled = phase == .locked && protection.isBlocking
         guard !locked else { return }
         access.isHidden = hasAccess
         accessNote.isHidden = hasAccess
@@ -108,16 +108,33 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         shortcutAvailable = false
         lockItem.title = Strings.lockItemNoShortcut
         hint.title = Strings.shortcutTaken(shortcut)
+        item.button?.toolTip = Strings.tooltipNoShortcut
     }
 
-    private func show(locked: Bool) {
+    /// What the locked menu's first line says: only "Locked" when it is (QA L1, L4).
+    static func statusLine(_ protection: Protection) -> String {
+        switch protection {
+        case .on, .off: return Strings.lockedLine
+        case .checking: return Strings.checkingLine
+        case .paused(.screenLocked): return Strings.pausedLockScreenLine
+        case .paused(.away): return Strings.pausedAwayLine
+        case .paused: return Strings.pausedUnknownLine
+        case .typingLeaks(let owner): return Strings.typingLeaksLine(owner)
+        case .unverified: return Strings.unverifiedLine
+        case .handingOver: return Strings.handingOverLine
+        }
+    }
+
+    private func show(locked: Bool, protection: Protection) {
         for i in [lockItem, hint, access, accessNote, login, updates, installUpdate, about, quit] { i.isHidden = locked }
         separators.last?.isHidden = locked
         lockedLine.isHidden = !locked
+        lockedLine.title = Self.statusLine(protection)
         unlockItem.isHidden = !locked
-        // The bolt: drawn back while unlocked, shot through the ring while locked (or prompting).
-        item.button?.image = latchGlyph(locked: locked)
-        item.button?.toolTip = locked ? Strings.lockedLine : Strings.tooltip(shortcut)
+        // The bolt: shot through the ring only while keys and clicks really are blocked.
+        let blocking = locked && (protection == .on || protection == .handingOver)
+        item.button?.image = latchGlyph(locked: blocking)
+        item.button?.toolTip = locked ? Self.statusLine(protection) : (shortcutAvailable ? Strings.tooltip(shortcut) : Strings.tooltipNoShortcut)
     }
 
     @objc private func lockChosen() { onLock?() }

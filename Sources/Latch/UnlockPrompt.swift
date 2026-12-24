@@ -3,9 +3,10 @@ import Darwin
 import LatchCore
 import LocalAuthentication
 
-/// The system's own prompt: Touch ID, or the login password when Touch ID isn't available,
-/// enrolled or allowed (after a restart, after 48 hours, after five failed fingers). Latch never
-/// sees, asks for or stores the password; it only learns success or failure.
+/// The system's own prompt for the device owner: Touch ID, a paired Apple Watch, or the login password,
+/// whichever macOS offers (Touch ID isn't offered after a restart, after 48 hours, or after five failed
+/// fingers). Latch never sees, asks for or stores the password; it only learns success or failure, and
+/// not which way the person proved it.
 @MainActor
 final class LocalAuthPrompt: Authenticating {
     private var context: LAContext?
@@ -29,7 +30,8 @@ final class LocalAuthPrompt: Authenticating {
             let code = (error as NSError?)?.code
             let outcome = AuthOutcome.from(success: success, errorCode: code)
             NSLog("Latch: prompt ended: %@ (error %@)", String(describing: outcome), code.map(String.init) ?? "none")
-            DispatchQueue.main.async { MainActor.assumeIsolated { completion(outcome) } }
+            // By the main run loop, so the answer is served inside an alert or menu too (QA L5).
+            MainRunLoop.perform { completion(outcome) }
         }
     }
 
@@ -40,39 +42,55 @@ final class LocalAuthPrompt: Authenticating {
     }
 }
 
-/// Finds the system prompt on screen: its windows (for clicks) and whether it has the keyboard.
+/// Finds the system prompt on screen: its one window (for clicks) and whether it has the keyboard.
+/// On a Mac with macOS 27.2 the prompt is `coreautha`, one window, 260 × 257 and then 260 × 317
+/// with the password field.
 @MainActor
 final class SystemPromptLocator: PromptLocating {
-    private var known: [pid_t: Bool] = [:]
+    /// Processes known to be the prompt. Only matches are remembered; a process that didn't match, or
+    /// whose path couldn't be read, is looked up again every time (QA L2).
+    private var prompts: Set<pid_t> = []
+    private var windowsBefore: Set<Int> = []
     private var logged: Set<String> = []
 
-    /// Process identities are looked up afresh for each prompt, so a reused process ID or one failed
-    /// lookup lasts one prompt at most.
-    func promptStarted() { known = [:] }
+    func promptStarted() {
+        prompts = []
+        windowsBefore = Set(Self.windowList().compactMap { ($0[kCGWindowNumber as String] as? NSNumber)?.intValue })
+    }
 
-    func routing() -> PromptRouting {
-        let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
-            as? [[String: Any]] ?? []
-        // In the same top-left-origin coordinates as the window list: only sizes are compared.
-        let screens = NSScreen.screens.map(\.frame)
-        var rects: [CGRect] = []
-        for w in windows {
+    func routing(validUntil: UInt64) -> PromptRouting {
+        let screens = Self.screensInWindowCoordinates()
+        var infos: [WindowInfo] = []
+        for w in Self.windowList() {
             guard let pid = (w[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
+                  let number = (w[kCGWindowNumber as String] as? NSNumber)?.intValue,
                   let boundsDict = w[kCGWindowBounds as String] as? NSDictionary,
-                  let bounds = CGRect(dictionaryRepresentation: boundsDict as CFDictionary),
-                  (w[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1 > 0 else { continue }
-            if isAuthenticationUI(pid) {
-                let plausible = PromptProcess.isPlausibleWindow(bounds, screens: screens)
-                if plausible { rects.append(bounds) }
-                note("prompt window: pid \(pid) \(Self.path(of: pid) ?? "?") \(bounds)\(plausible ? "" : " (ignored: too large or too small)")")
+                  let bounds = CGRect(dictionaryRepresentation: boundsDict as CFDictionary) else { continue }
+            let alpha = (w[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1
+            let isPrompt = isAuthenticationUI(pid)
+            infos.append(WindowInfo(number: number, pid: pid, bounds: bounds, alpha: alpha, isPromptProcess: isPrompt))
+            if isPrompt {
+                note("prompt window: pid \(pid) \(Self.path(of: pid) ?? "?") \(bounds)")
+            } else if !windowsBefore.contains(number), alpha > 0 {
+                // A window that appeared during the prompt from a process Latch doesn't know: logged
+                // once, so a prompt drawn by another process shows up in the logs.
+                note("other window during the prompt: pid \(pid) \(Self.path(of: pid) ?? "?") \(bounds)")
             }
+        }
+        let pick = PromptPick.choose(infos, screens: screens)
+        switch pick {
+        case .ambiguous(let count): note("prompt ambiguous: \(count) candidate windows; nothing passes")
+        case .found(_, let blocker?): note("prompt covered by pid \(blocker.pid) \(Self.path(of: blocker.pid) ?? "?") \(blocker.bounds); no clicks pass")
+        default: break
         }
         let front = NSWorkspace.shared.frontmostApplication?.processIdentifier
         let secure = SystemState.secureInputOwnerPID()
-        let keyboard = (front.map(isAuthenticationUI) ?? false) || (secure.map(isAuthenticationUI) ?? false)
-        note("keyboard: front \(front.map { "\($0) \(Self.path(of: $0) ?? "?")" } ?? "none"), secure input \(secure.map(String.init) ?? "off") → \(keyboard ? "prompt" : "dropped")")
-        return PromptRouting(keyboardToPrompt: keyboard, windows: rects)
+        let routing = pick.routing(frontmostPID: front, secureInputPID: secure, validUntil: validUntil)
+        note("keyboard: front \(front.map { "\($0) \(Self.path(of: $0) ?? "?")" } ?? "none"), secure input \(secure.map(String.init) ?? "off") → \(routing.keyboardToPrompt ? "prompt" : "dropped")")
+        return routing
     }
+
+    func pointerLocation() -> CGPoint? { CGEvent(source: nil)?.location }
 
     func movePointer(into rect: CGRect) {
         CGWarpMouseCursorPosition(CGPoint(x: rect.midX, y: rect.midY))
@@ -80,13 +98,26 @@ final class SystemPromptLocator: PromptLocating {
     }
 
     private func isAuthenticationUI(_ pid: pid_t) -> Bool {
-        if let cached = known[pid] { return cached }
-        let result = Self.path(of: pid).map(PromptProcess.isAuthenticationUI(executablePath:)) ?? false
-        known[pid] = result
-        return result
+        if prompts.contains(pid) { return true }
+        guard let path = Self.path(of: pid), PromptProcess.isAuthenticationUI(executablePath: path) else { return false }
+        prompts.insert(pid)
+        return true
     }
 
-    /// Each distinct line once per launch, so the first real run shows which process draws the prompt.
+    /// On-screen windows, front to back.
+    private static func windowList() -> [[String: Any]] {
+        CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
+    }
+
+    /// Display frames in the window list's coordinates: origin at the top left of the main display, y down.
+    private static func screensInWindowCoordinates() -> [CGRect] {
+        guard let main = NSScreen.screens.first else { return [] }
+        return NSScreen.screens.map { s in
+            CGRect(x: s.frame.minX, y: main.frame.maxY - s.frame.maxY, width: s.frame.width, height: s.frame.height)
+        }
+    }
+
+    /// Each distinct line once per launch.
     private func note(_ line: String) {
         guard logged.insert(line).inserted else { return }
         NSLog("Latch: %@", line)

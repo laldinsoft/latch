@@ -8,8 +8,26 @@ final class LockedNotice: LockNoticing {
     private var panel: NSPanel?
     private let label = NSTextField(labelWithString: "")
     private var hideWork: DispatchWorkItem?
+    /// A warning stays up until cleared; short messages don't replace it.
+    private var warning: String?
 
     func show(_ text: String) {
+        guard warning == nil else { return }
+        present(text, fades: true)
+    }
+
+    func showWarning(_ text: String) {
+        warning = text
+        present(text, fades: false)
+    }
+
+    func clearWarning() {
+        guard warning != nil else { return }
+        warning = nil
+        hide()
+    }
+
+    private func present(_ text: String, fades: Bool) {
         let panel = self.panel ?? makePanel()
         self.panel = panel
         label.stringValue = text
@@ -23,10 +41,13 @@ final class LockedNotice: LockNoticing {
                                   width: size.width, height: size.height), display: false)
         }
         label.frame.origin = CGPoint(x: 20, y: 11)
-        panel.alphaValue = 1
+        // Through the animator, so a fade still running is replaced rather than finishing at 0.
+        NSAnimationContext.runAnimationGroup { $0.duration = 0; panel.animator().alphaValue = 1 }
         panel.orderFrontRegardless()
 
         hideWork?.cancel()
+        hideWork = nil
+        guard fades else { return }
         let work = DispatchWorkItem { [weak self] in self?.fadeOut() }
         hideWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + LockTiming.noticeDuration, execute: work)
@@ -43,8 +64,8 @@ final class LockedNotice: LockNoticing {
         hideWork = nil
         NSAnimationContext.runAnimationGroup({ $0.duration = 0.3; panel.animator().alphaValue = 0 }) {
             MainActor.assumeIsolated { [weak self] in
-                // A touch during the fade showed it again: leave it up.
-                guard let self, self.hideWork == nil else { return }
+                // A touch or a warning during the fade showed it again: leave it up.
+                guard let self, self.hideWork == nil, self.warning == nil else { return }
                 panel.orderOut(nil)
             }
         }

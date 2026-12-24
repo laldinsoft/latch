@@ -54,7 +54,7 @@ final class LockMachineTests: XCTestCase {
 
     func testAPromptLeftAloneTimesOutToLocked() {
         var m = prompting()
-        XCTAssertEqual(m.handle(.promptTimedOut(attempt: 1)), .dismissPrompt(attempt: 1))
+        XCTAssertEqual(m.handle(.promptTimedOut(attempt: 1, wasUsable: true)), .dismissPrompt(attempt: 1))
         XCTAssertEqual(m.phase, .locked)
         // The prompt's own cancel arrives afterwards: ignored.
         XCTAssertEqual(m.handle(.authFinished(attempt: 1, .cancelled)), .none)
@@ -64,7 +64,7 @@ final class LockMachineTests: XCTestCase {
     /// A success that arrives after Latch took the prompt down (timeout, Esc, sleep) is not an unlock:
     /// the person presses Esc again.
     func testALateSuccessForADismissedPromptIsIgnored() {
-        for dismiss: LockEvent in [.promptTimedOut(attempt: 1), .escapePressed, .interrupted] {
+        for dismiss: LockEvent in [.promptTimedOut(attempt: 1, wasUsable: true), .escapePressed, .interrupted] {
             var m = prompting()
             XCTAssertEqual(m.handle(dismiss), .dismissPrompt(attempt: 1), "\(dismiss)")
             XCTAssertEqual(m.handle(.authFinished(attempt: 1, .success)), .none, "\(dismiss)")
@@ -78,7 +78,7 @@ final class LockMachineTests: XCTestCase {
         XCTAssertEqual(m.handle(.escapePressed), .showPrompt(attempt: 2))
         XCTAssertEqual(m.handle(.authFinished(attempt: 1, .success)), .none)
         XCTAssertEqual(m.phase, .authenticating(attempt: 2))
-        XCTAssertEqual(m.handle(.promptTimedOut(attempt: 1)), .none, "an old prompt's timer")
+        XCTAssertEqual(m.handle(.promptTimedOut(attempt: 1, wasUsable: true)), .none, "an old prompt's timer")
         XCTAssertEqual(m.phase, .authenticating(attempt: 2))
         XCTAssertEqual(m.handle(.authFinished(attempt: 2, .success)), .release(.authenticated))
     }
@@ -125,7 +125,7 @@ final class LockMachineTests: XCTestCase {
 
     func testUnlockedIgnoresLockOnlyEvents() {
         var m = LockMachine()
-        for e: LockEvent in [.escapePressed, .unlockChosen, .authFinished(attempt: 1, .success), .promptTimedOut(attempt: 1), .interrupted] {
+        for e: LockEvent in [.escapePressed, .unlockChosen, .authFinished(attempt: 1, .success), .promptTimedOut(attempt: 1, wasUsable: true), .interrupted] {
             XCTAssertEqual(m.handle(e), .none, "\(e)")
             XCTAssertEqual(m.phase, .unlocked)
         }
@@ -134,16 +134,21 @@ final class LockMachineTests: XCTestCase {
     /// Every event in every phase: only an `.authFinished(current, .success)` ever produces
     /// `.release(.authenticated)`.
     func testExhaustively() {
-        let events: [LockEvent] = [
+        let perAttempt: [LockEvent] = (1...5).flatMap { n -> [LockEvent] in
+            [.authFinished(attempt: n, .success), .authFinished(attempt: n, .failed), .authFinished(attempt: n, .cancelled),
+             .authFinished(attempt: n, .unavailable(-1004)), .promptTimedOut(attempt: n, wasUsable: true),
+             .promptTimedOut(attempt: n, wasUsable: false)]
+        }
+        let events: [LockEvent] = perAttempt + [
             .lockRequested(blockers: []), .lockRequested(blockers: [.noAccessibility]), .escapePressed, .unlockChosen,
-            .authFinished(attempt: 1, .success), .authFinished(attempt: 2, .success), .authFinished(attempt: 1, .failed),
-            .authFinished(attempt: 1, .cancelled), .authFinished(attempt: 1, .unavailable(-1004)),
-            .promptTimedOut(attempt: 1), .interrupted, .mustRelease(.authenticated), .mustRelease(.accessLost),
-            .mustRelease(.tapLost), .mustRelease(.quitting), .mustRelease(.debugDeadline)
+            .interrupted, .lockScreenConfirmed, .handOverFailed,
+            .mustRelease(.authenticated), .mustRelease(.handedToLockScreen), .mustRelease(.accessLost),
+            .mustRelease(.tapLost), .mustRelease(.quitting), .mustRelease(.debugDeadline), .mustRelease(.notCovered)
         ]
-        var seen = Set<String>()
-        func walk(_ m: LockMachine, depth: Int) {
-            guard depth > 0 else { return }
+        // Every reachable state (prompts numbered up to 5), each with every event.
+        var seen: Set<String> = []
+        var queue = [LockMachine()]
+        while let m = queue.popLast() {
             for e in events {
                 var next = m
                 let before = next.phase
@@ -153,14 +158,63 @@ final class LockMachineTests: XCTestCase {
                         return XCTFail("\(e) in \(before) unlocked")
                     }
                 }
+                // Only a confirmed lock screen, during a hand-over, may end the lock as handed over.
+                if action == .release(.handedToLockScreen) {
+                    XCTAssertTrue(m.handingOver && e == .lockScreenConfirmed, "\(e) in \(before) handed over")
+                }
                 if next.phase == .unlocked, before != .unlocked {
                     XCTAssertEqual(action.isRelease, true, "\(e) in \(before) left the lock without a release")
                 }
-                let key = "\(next.phase)/\(next.attempts)"
-                if seen.insert(key).inserted || depth > 2 { walk(next, depth: depth - 1) }
+                let key = "\(next.phase)/\(next.attempts)/\(next.unusablePrompts)/\(next.handingOver)"
+                if next.attempts <= 5, seen.insert(key).inserted { queue.append(next) }
             }
         }
-        walk(LockMachine(), depth: 5)
+        XCTAssertTrue(seen.contains { $0.hasSuffix("/true") }, "the walk reached a hand-over")
+    }
+
+    // MARK: Hand-over to the macOS lock screen (QA L2)
+
+    func testThreeUnusablePromptsInARowHandOver() {
+        var m = locked()
+        _ = m.handle(.escapePressed)
+        XCTAssertEqual(m.handle(.authFinished(attempt: 1, .unavailable(-1004))), .promptEnded(.unavailable(-1004)))
+        _ = m.handle(.escapePressed)
+        XCTAssertEqual(m.handle(.promptTimedOut(attempt: 2, wasUsable: false)), .dismissPrompt(attempt: 2))
+        _ = m.handle(.escapePressed)
+        XCTAssertEqual(m.handle(.authFinished(attempt: 3, .unavailable(-10))), .handOver)
+        XCTAssertTrue(m.handingOver)
+        XCTAssertEqual(m.phase, .locked, "still locked until macOS's lock screen is confirmed")
+        XCTAssertEqual(m.handle(.escapePressed), .none, "no prompt while handing over")
+        XCTAssertEqual(m.handle(.mustRelease(.handedToLockScreen)), .none, "only the confirmation counts")
+        XCTAssertEqual(m.handle(.lockScreenConfirmed), .release(.handedToLockScreen))
+        XCTAssertEqual(m.phase, .unlocked)
+    }
+
+    func testAUsablePromptResetsTheCount() {
+        for usable: LockEvent in [.authFinished(attempt: 2, .cancelled), .authFinished(attempt: 2, .failed),
+                                  .promptTimedOut(attempt: 2, wasUsable: true)] {
+            var m = locked()
+            _ = m.handle(.escapePressed)
+            _ = m.handle(.authFinished(attempt: 1, .unavailable(-1)))
+            _ = m.handle(.escapePressed)
+            _ = m.handle(usable)
+            XCTAssertEqual(m.unusablePrompts, 0, "\(usable)")
+            _ = m.handle(.escapePressed)
+            _ = m.handle(.authFinished(attempt: 3, .unavailable(-1)))
+            _ = m.handle(.escapePressed)
+            XCTAssertNotEqual(m.handle(.authFinished(attempt: 4, .unavailable(-1))), .handOver, "\(usable)")
+        }
+    }
+
+    func testAFailedHandOverStaysLockedAndAllowsPromptsAgain() {
+        var m = locked()
+        for n in 1...3 { _ = m.handle(.escapePressed); _ = m.handle(.authFinished(attempt: n, .unavailable(-1))) }
+        XCTAssertTrue(m.handingOver)
+        XCTAssertEqual(m.handle(.handOverFailed), .handOverFailed)
+        XCTAssertFalse(m.handingOver)
+        XCTAssertEqual(m.phase, .locked)
+        XCTAssertEqual(m.handle(.lockScreenConfirmed), .none, "a late confirmation after giving up doesn't release")
+        XCTAssertEqual(m.handle(.escapePressed), .showPrompt(attempt: 4))
     }
 
     func testUpdatesRelaunchOnlyWhileUnlocked() {

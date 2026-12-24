@@ -63,8 +63,26 @@ final class InputFilterTests: XCTestCase {
 
     // MARK: Prompt up
 
-    private var focused: PromptRouting { PromptRouting(keyboardToPrompt: true, windows: [prompt]) }
-    private var unfocused: PromptRouting { PromptRouting(keyboardToPrompt: false, windows: [prompt]) }
+    private var focused: PromptRouting { PromptRouting(keyboardToPrompt: true, window: prompt) }
+    private var unfocused: PromptRouting { PromptRouting(keyboardToPrompt: false, window: prompt) }
+
+    /// QA L4: while another app's secure input hides the keyboard, a physical click asks for the prompt.
+    func testAClickUnlocksOnlyWhenAskedTo() {
+        XCTAssertEqual(InputFilter.decide(InputEvent(kind: .mouseDown), mode: .blockAll), .touched)
+        XCTAssertEqual(InputFilter.decide(InputEvent(kind: .mouseDown), mode: .blockAll, clickUnlocks: true), .escape)
+        XCTAssertEqual(InputFilter.decide(InputEvent(kind: .mouseDown, sourcePID: 77), mode: .blockAll, clickUnlocks: true), .pass,
+                       "a posted click is still just software input")
+        XCTAssertEqual(InputFilter.decide(InputEvent(kind: .mouseMoved), mode: .blockAll, clickUnlocks: true), .touched)
+    }
+
+    /// QA L3: a routing sample stops counting once it is older than its lifetime.
+    func testStaleRoutingCountsAsNone() {
+        let r = PromptRouting(keyboardToPrompt: true, window: prompt, validUntil: 1_000)
+        XCTAssertEqual(r.current(atUptime: 1_000), r)
+        XCTAssertEqual(r.current(atUptime: 1_001), .none)
+        XCTAssertEqual(InputFilter.decide(key(36), mode: .prompt, routing: r.current(atUptime: 2_000)), .drop)
+        XCTAssertEqual(PromptRouting.lifetime, 400_000_000, "two lookups' time")
+    }
 
     func testPasswordKeysReachAFocusedPromptOnly() {
         for code: UInt16 in [0, 12, 18, 29, 36, 48, 49, 50, 51, 76, 82, 117, 123, 126] {
