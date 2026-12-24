@@ -1,0 +1,134 @@
+import AppKit
+import LatchCore
+
+/// The menu bar item. Unlocked, it offers the lock and the settings. Locked, only software can
+/// open it (the physical clicks are dropped), and it offers nothing that unlocks without Touch ID
+/// or the password: one line, and "Unlock…", which shows the same prompt as Esc.
+@MainActor
+final class MenuBarController: NSObject, NSMenuDelegate {
+    private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+    private let shortcut: Shortcut
+    private let title = NSMenuItem(title: Strings.appName, action: nil, keyEquivalent: "")
+    private let lockItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+    private let hint = NSMenuItem(title: Strings.unlockHint, action: nil, keyEquivalent: "")
+    private let access = NSMenuItem(title: Strings.accessItem, action: nil, keyEquivalent: "")
+    private let accessNote = NSMenuItem(title: Strings.accessNeeded, action: nil, keyEquivalent: "")
+    private let login = NSMenuItem(title: Strings.launchAtLogin, action: nil, keyEquivalent: "")
+    private let updates = NSMenuItem(title: Strings.updatesMenu, action: nil, keyEquivalent: "")
+    private let updateStatus = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+    private let checkNow = NSMenuItem(title: Strings.checkForUpdates, action: nil, keyEquivalent: "")
+    private let autoCheck = NSMenuItem(title: Strings.checkAutomatically, action: nil, keyEquivalent: "")
+    private let autoInstall = NSMenuItem(title: Strings.installAutomatically, action: nil, keyEquivalent: "")
+    private let installUpdate = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+    private let about = NSMenuItem(title: Strings.about, action: nil, keyEquivalent: "")
+    private let quit = NSMenuItem(title: Strings.quit, action: nil, keyEquivalent: "q")
+    private let lockedLine = NSMenuItem(title: Strings.lockedLine, action: nil, keyEquivalent: "")
+    private let unlockItem = NSMenuItem(title: Strings.unlockItem, action: nil, keyEquivalent: "")
+    private var separators: [NSMenuItem] = []
+    private var shortcutAvailable = true
+
+    var onLock: (() -> Void)?
+    var onUnlock: (() -> Void)?
+    var onAccess: (() -> Void)?
+    var onToggleLogin: (() -> Void)?
+    var onCheckForUpdates: (() -> Void)?
+    var onToggleAutoCheck: (() -> Void)?
+    var onToggleAutoInstall: (() -> Void)?
+    var onInstallUpdate: (() -> Void)?
+    var onAbout: (() -> Void)?
+    var onQuit: (() -> Void)?
+    var onOpenMenu: (() -> Void)?
+
+    init(shortcut: Shortcut, isDebugBuild: Bool) {
+        self.shortcut = shortcut
+        super.init()
+        let menu = NSMenu()
+        menu.delegate = self
+        menu.autoenablesItems = false
+        title.title = Strings.appName + (isDebugBuild ? Strings.debugSuffix : "")
+        title.isEnabled = false
+        lockItem.title = Strings.lockItem(shortcut)
+        hint.isEnabled = false
+        accessNote.isEnabled = false
+        lockedLine.isEnabled = false
+        updateStatus.isEnabled = false
+
+        let sub = NSMenu()
+        sub.autoenablesItems = false
+        for i in [updateStatus, NSMenuItem.separator(), checkNow, autoCheck, autoInstall] { sub.addItem(i) }
+        updates.submenu = sub
+
+        let wiring: [(NSMenuItem, Selector)] = [
+            (lockItem, #selector(lockChosen)), (unlockItem, #selector(unlockChosen)), (access, #selector(accessChosen)),
+            (login, #selector(loginChosen)), (checkNow, #selector(checkChosen)), (autoCheck, #selector(autoCheckChosen)),
+            (autoInstall, #selector(autoInstallChosen)), (installUpdate, #selector(installChosen)),
+            (about, #selector(aboutChosen)), (quit, #selector(quitChosen))
+        ]
+        for (entry, action) in wiring { entry.target = self; entry.action = action }
+
+        func separator() -> NSMenuItem { let s = NSMenuItem.separator(); separators.append(s); return s }
+        for i in [title, separator(), lockItem, hint, access, accessNote, lockedLine, unlockItem, separator(),
+                  installUpdate, updates, login, about, quit] {
+            menu.addItem(i)
+        }
+        item.menu = menu
+        item.button?.setAccessibilityLabel(Strings.appName)
+        show(locked: false)
+    }
+
+    func menuWillOpen(_ menu: NSMenu) { onOpenMenu?() }
+
+    /// The whole menu for the current phase.
+    func update(phase: LockPhase, hasAccess: Bool, loginEnabled: Bool, loginNeedsApproval: Bool,
+                updateStatus status: String, autoCheck check: Bool, autoInstall install: Bool, installable: String?,
+                updaterBusy: Bool) {
+        let locked = phase != .unlocked
+        show(locked: locked)
+        unlockItem.isEnabled = phase == .locked
+        guard !locked else { return }
+        access.isHidden = hasAccess
+        accessNote.isHidden = hasAccess
+        lockItem.title = shortcutAvailable ? Strings.lockItem(shortcut) : Strings.lockItemNoShortcut
+        login.state = loginEnabled ? .on : (loginNeedsApproval ? .mixed : .off)
+        login.title = loginNeedsApproval ? Strings.launchAtLoginApproval : Strings.launchAtLogin
+        updateStatus.title = status
+        autoCheck.state = check ? .on : .off
+        autoInstall.state = install ? .on : .off
+        autoInstall.isEnabled = check
+        if let installable {
+            installUpdate.title = Strings.installAndRelaunch(installable)
+            installUpdate.isHidden = false
+            installUpdate.isEnabled = !updaterBusy
+        } else {
+            installUpdate.isHidden = true
+        }
+    }
+
+    func shortcutUnavailable() {
+        shortcutAvailable = false
+        lockItem.title = Strings.lockItemNoShortcut
+        hint.title = Strings.shortcutTaken(shortcut)
+    }
+
+    private func show(locked: Bool) {
+        for i in [lockItem, hint, access, accessNote, login, updates, installUpdate, about, quit] { i.isHidden = locked }
+        separators.last?.isHidden = locked
+        lockedLine.isHidden = !locked
+        unlockItem.isHidden = !locked
+        // Placeholder glyphs until the designer's: an open lock, a closed one.
+        let symbol = locked ? "lock.fill" : "lock.open"
+        item.button?.image = NSImage(systemSymbolName: symbol, accessibilityDescription: Strings.appName)
+        item.button?.toolTip = locked ? Strings.lockedLine : Strings.tooltip(shortcut)
+    }
+
+    @objc private func lockChosen() { onLock?() }
+    @objc private func unlockChosen() { onUnlock?() }
+    @objc private func accessChosen() { onAccess?() }
+    @objc private func loginChosen() { onToggleLogin?() }
+    @objc private func checkChosen() { onCheckForUpdates?() }
+    @objc private func autoCheckChosen() { onToggleAutoCheck?() }
+    @objc private func autoInstallChosen() { onToggleAutoInstall?() }
+    @objc private func installChosen() { onInstallUpdate?() }
+    @objc private func aboutChosen() { onAbout?() }
+    @objc private func quitChosen() { onQuit?() }
+}

@@ -1,0 +1,88 @@
+import Foundation
+
+/// Every string a person can see, in one place for the writer. Placeholder words.
+public enum Strings {
+    public static let appName = "Latch"
+
+    // MARK: Menu, unlocked
+    public static func lockItem(_ shortcut: Shortcut) -> String { "Lock Keyboard and Trackpad  \(shortcut.symbols)" }
+    public static let lockItemNoShortcut = "Lock Keyboard and Trackpad"
+    public static let unlockHint = "Press Esc, then Touch ID or your password, to unlock"
+    public static func shortcutTaken(_ shortcut: Shortcut) -> String { "\(shortcut.spoken) is taken by another app" }
+    public static let accessItem = "Allow Accessibility Access…"
+    public static let accessNeeded = "Latch needs Accessibility access to lock"
+    public static let launchAtLogin = "Launch at Login"
+    public static let launchAtLoginApproval = "Launch at Login — Approval Needed…"
+    public static let updatesMenu = "Updates"
+    public static let checkForUpdates = "Check for Updates…"
+    public static let checkAutomatically = "Check Automatically"
+    public static let installAutomatically = "Install Automatically"
+    public static func installAndRelaunch(_ version: String) -> String { "Install \(version) and Relaunch" }
+    public static let about = "About Latch"
+    public static let quit = "Quit Latch"
+    public static let debugSuffix = " (debug build)"
+    public static func tooltip(_ shortcut: Shortcut) -> String { "Latch · \(shortcut.spoken) to lock, Esc to unlock" }
+
+    // MARK: Menu, locked (only software can open it while locked)
+    public static let lockedLine = "Locked · press Esc to unlock"
+    public static let unlockItem = "Unlock…"
+
+    // MARK: On screen while locked
+    public static let lockedNotice = "Locked · press Esc"
+    public static let stillLockedNotice = "Still locked · press Esc to try again"
+    public static let promptUnavailableNotice = "Couldn't show the unlock prompt · press Esc to try again"
+
+    // MARK: The system prompt ("“Latch” is trying to …")
+    public static let promptReason = "unlock the keyboard and trackpad"
+
+    // MARK: Refusals
+    public static let refusedTitle = "Latch can't lock right now"
+    public static let refusedNoAccess =
+        "Latch needs Accessibility access to block the keyboard and trackpad. Allow Latch in System Settings ▸ Privacy & Security ▸ Accessibility, then lock again."
+    public static func refusedNoAuth(_ why: String) -> String {
+        "macOS can't ask for Touch ID or your password here (\(why)), so there would be no way to unlock. Latch didn't lock."
+    }
+    public static func refusedSecureInput(_ owner: String?) -> String {
+        let who = owner.map { "\($0) has" } ?? "Another app has"
+        return "\(who) secure typing on (a password field, or Secure Keyboard Entry), and macOS hides those keystrokes from Latch, so they would get through. Close the password field or turn Secure Keyboard Entry off, then lock again."
+    }
+    public static let openAccessibility = "Open Accessibility Settings"
+    public static let ok = "OK"
+
+    // MARK: When a lock ends without an unlock
+    public static let accessLostTitle = "Latch stopped locking"
+    public static let accessLost =
+        "Latch's Accessibility access was turned off while the Mac was locked, so Latch let go of the keyboard and trackpad and quit. Allow it again in System Settings ▸ Privacy & Security ▸ Accessibility."
+    public static let tapLostTitle = "Latch stopped locking"
+    public static let tapLost = "macOS stopped Latch's keyboard and trackpad block and it couldn't be restarted, so the Mac is unlocked."
+
+    // MARK: About
+    public static func aboutCredits(_ shortcut: Shortcut) -> String {
+        "Press \(shortcut.spoken) to lock the keyboard and trackpad. Press Esc, then Touch ID or your password, to unlock.\nhttps://github.com/laldinsoft/latch"
+    }
+
+    // MARK: Updates
+    public static let updateBusy = "An update check or install is already running."
+    public static let tryAgain = "Try again in a moment."
+    public static let upToDateTitle = "Latch is up to date."
+    public static func upToDate(_ version: String?) -> String { "You have \(version ?? "this version"), and there is no newer release." }
+    public static let checkFailedTitle = "Couldn't check for updates."
+    public static let installFailedTitle = "The update wasn't installed."
+    public static func updateAvailableTitle(_ version: String) -> String { "Latch \(version) is available." }
+    public static func updateAvailable(_ current: String?) -> String {
+        "You have \(current ?? "an older version"). Installing replaces this copy and reopens Latch."
+    }
+    public static let installAndRelaunchButton = "Install and Relaunch"
+    public static let notNow = "Not Now"
+    public static let releaseNotes = "Release Notes"
+    public static let unlockFirst = "Unlock first: Latch never updates while the Mac is locked."
+    public static func statusIdle(_ version: String, auto: Bool) -> String { auto ? "Version \(version)" : "Automatic checks are off" }
+    public static let statusChecking = "Checking…"
+    public static func statusUpToDate(_ version: String) -> String { "Up to date (\(version))" }
+    public static func statusAvailable(_ version: String) -> String { "Version \(version) is available" }
+    public static func statusDownloading(_ version: String) -> String { "Downloading \(version)…" }
+    public static func statusReady(_ version: String, auto: Bool) -> String {
+        auto ? "Version \(version) is ready and installs while Latch is unlocked" : "Version \(version) is ready to install"
+    }
+    public static func statusFailed(_ why: String) -> String { "Failed: \(why)" }
+}
