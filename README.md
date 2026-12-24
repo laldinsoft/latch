@@ -20,9 +20,9 @@ offers, to unlock.
   confirm the block, it doesn't lock, or the lock ends and it says so.
 - **It never blocks the macOS lock screen or another user.** While the macOS lock screen is up, or
   another user has the screen, Latch lets everything through and its menu says so. It blocks again
-  as soon as it sees your desktop is back. If it can't tell (for example, macOS said the screen
-  locked but never said it unlocked), it keeps not blocking, says so on screen, and offers **Block
-  Again** in its menu.
+  when macOS says the screen unlocked or your session is back, or when you choose **Block Again**.
+  If it can't tell (for example, macOS said the screen locked but never said it unlocked), it keeps
+  not blocking, says so on screen, and offers **Block Again** in its menu.
 - **Unlocking is macOS's own prompt.** Latch never sees, asks for or stores your password; it only
   learns whether macOS accepted you, not how. Cancel, a wrong finger or password, or a prompt left
   alone for a minute all leave the Mac locked.
@@ -60,7 +60,9 @@ Read this before relying on it.
   - If an app turns it on *after* the lock, typing reaches that app. Latch shows a message saying
     so for as long as it lasts, keeps blocking clicks, and lets a click (instead of Esc, which it
     can't see then) open the unlock prompt. That includes another app's password dialog, even one
-    drawn by macOS, and one that appears while Latch's own prompt is up.
+    drawn by macOS, and one that appears while Latch's own prompt is up. While the prompt is up,
+    Latch treats secure typing as its prompt's only when it has found the prompt's one window and the
+    typing belongs to that window's process; otherwise the message comes within half a second.
   - While the unlock prompt's own password field has focus, system shortcuts such as Command–Tab
     may work until the prompt closes. Latch can't tell that field apart from another macOS password
     dialog drawn by the same system process at the same time.

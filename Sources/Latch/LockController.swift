@@ -152,9 +152,8 @@ final class LockController {
     private var revivalsChecked = 0
 
     private(set) var routing = PromptRouting.none
-    /// The process of the window found as this prompt, once found: the only secure-input holder that
-    /// is Latch's own prompt.
-    private var promptPID: Int32?
+    /// Prompt lookups in a row at which a secure-input holder didn't match the prompt's window.
+    private var unmatchedLookups = 0
     private var promptWindow: CGRect?
     private var promptDeadline: TimeInterval = 0
     /// What the tap list reported when a lock was refused as `.notCovered`, for the alert.
@@ -363,8 +362,10 @@ final class LockController {
             if !awake.hold() { NSLog("Latch: couldn't hold every keep-awake assertion; retrying every 30 s") }
             setProtection(.on)
             applyMode()
-            // Secure input may have come on meanwhile: decide that before saying anything.
+            // Secure input may have come on meanwhile, or ended: decide that before saying anything,
+            // and take down a warning about typing that has stopped (QA round 4).
             checkSecureInput()
+            if protection == .on { notice.clearWarning() }
             if v.announce { showIfBlocking(Strings.lockedNotice) }
             return
         }
@@ -408,23 +409,34 @@ final class LockController {
     }
 
     /// Keystrokes into a secure field bypass every tap (TN2150), so Esc can't reach Latch either. The
-    /// only holder that is fine is Latch's own prompt, showing now (QA L4, round 3); for any other
-    /// holder, another app's dialog drawn by the same system process included, say so on screen and
-    /// let a click ask for the prompt.
-    private func checkSecureInput() {
+    /// only holder that is fine is Latch's own prompt, showing now: the latest lookup found exactly its
+    /// one window, and the holder is that window's process (QA L4, rounds 3 and 4). For any other holder,
+    /// another app's dialog drawn by the same system process included, say so on screen and let a
+    /// click ask for the prompt.
+    ///
+    /// While the prompt is up this is decided at each lookup (five a second). A holder that doesn't
+    /// match gets one more lookup, in case the window was changing, then the warning. (On macOS 27.2
+    /// the window is found within a tenth of a second and secure input comes on seconds later, so an
+    /// ordinary prompt never waits.)
+    private func checkSecureInput(atLookup: Bool = false) {
         guard protection == .on || protection.clickUnlocks else { return }
-        let leak: String??
-        switch system.secureInput() {
-        case .off:
-            leak = nil
-        case .on(let owner, let isPrompt, let pid):
-            // Our prompt's window not found yet: wait for it (a fifth of a second) rather than flash
-            // a warning.
-            if machine.isPrompting, isPrompt, promptPID == nil { return }
-            let ours = machine.isPrompting && isPrompt && pid != nil && pid == promptPID
-            leak = ours ? nil : .some(owner)
+        var leaking = false
+        var owner: String?
+        if case .on(let holder, let isPrompt, let pid) = system.secureInput() {
+            let current = routing.current(atUptime: env.uptime())
+            let ours = machine.isPrompting && isPrompt && pid != nil && pid == current.pid
+            leaking = !ours
+            owner = holder
         }
-        if let owner = leak {
+        if machine.isPrompting {
+            if !leaking {
+                unmatchedLookups = 0
+            } else if protection == .on {
+                if atLookup { unmatchedLookups += 1 }
+                guard unmatchedLookups >= 2 else { return }
+            }
+        }
+        if leaking {
             guard protection != .typingLeaks(owner: owner) else { return }
             NSLog("Latch: secure input is on while locked (%@): its keystrokes bypass the lock", owner ?? "unknown app")
             setProtection(.typingLeaks(owner: owner))
@@ -441,13 +453,13 @@ final class LockController {
     func routingTick() {
         guard machine.isPrompting, desktop.isActive else { return }
         routing = locator.routing(validUntil: env.uptime() + PromptRouting.lifetime)
-        if let pid = routing.pid { promptPID = pid }
         // Follow the prompt: when it appears or moves, put the pointer on it if it isn't already.
         if let window = routing.window, window != promptWindow {
             promptWindow = window
             if let p = locator.pointerLocation(), window.contains(p) {} else { locator.movePointer(into: window) }
         }
         applyMode()
+        checkSecureInput(atLookup: true)
     }
 
     func promptTimedOut(attempt: Int) { perform(machine.handle(.promptTimedOut(attempt: attempt))) }
@@ -525,7 +537,7 @@ final class LockController {
 
     private func showPrompt(_ attempt: Int) {
         routing = .none
-        promptPID = nil
+        unmatchedLookups = 0
         promptWindow = nil
         promptDeadline = env.monotonic() + LockTiming.promptTimeout
         locator.promptStarted()
@@ -541,7 +553,7 @@ final class LockController {
         cancelRouting?(); cancelRouting = nil
         cancelPromptTimeout?(); cancelPromptTimeout = nil
         routing = .none
-        promptPID = nil
+        unmatchedLookups = 0
         promptWindow = nil
     }
 

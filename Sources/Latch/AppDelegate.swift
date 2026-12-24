@@ -133,6 +133,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         observeSystem()
         refreshMenu()
+        updatePrompts.lockCount = { [unowned self] in lockCount }
         updater.start()
         // After launch, not during it; anything queued after this runs once the alert is closed.
         DispatchQueue.main.async { [weak self] in self?.explainLastStopIfNeeded() }

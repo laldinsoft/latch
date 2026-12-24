@@ -251,9 +251,9 @@ final class QARoundThreeTests: XCTestCase {
         XCTAssertNil(r.notice.warning)
     }
 
-    /// `testBothSignsTogether`: the key and `loginwindow` both seen. Was: an avoidable "can't tell"
-    /// pause needing Block Again. Now `loginwindow` leaving ends it.
-    func testBothSignsTogetherNeedNoBlockAgain() {
+    /// `testBothSignsTogether`, reversed by QA round 4 (`testLoginWindowAndKey`): with the key seen too,
+    /// `loginwindow` leaving the front isn't enough; the unlocked notice ends the pause.
+    func testBothSignsTogetherWaitForTheUnlockedNotice() {
         let r = Rig()
         r.engage()
         r.system.desktop = DesktopReading(onConsole: true, screenLockKey: true, loginWindowFront: true)
@@ -261,7 +261,10 @@ final class QARoundThreeTests: XCTestCase {
         XCTAssertEqual(r.input.mode, .passAll)
         XCTAssertTrue(r.lock.tracker.loginWindowSeen)
         r.system.desktop = DesktopReading(onConsole: true)
-        tick(r)
+        tick(r, 30)
+        XCTAssertEqual(r.input.mode, .passAll)
+        XCTAssertEqual(r.notice.warning, Strings.pausedUnknownNotice)
+        r.lock.screen(locked: false)
         XCTAssertEqual(r.input.mode, .blockAll)
         XCTAssertNil(r.notice.warning)
     }

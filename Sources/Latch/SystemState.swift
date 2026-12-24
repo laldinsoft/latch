@@ -26,7 +26,8 @@ final class SystemState: SystemStateReading {
         let front = NSWorkspace.shared.frontmostApplication
         return DesktopReading(onConsole: d.flatMap { ($0[kCGSessionOnConsoleKey] as? NSNumber)?.boolValue },
                               screenLockKey: (d?["CGSSessionScreenIsLocked"] as? NSNumber)?.boolValue == true,
-                              loginWindowFront: front.map { $0.bundleIdentifier == "com.apple.loginwindow" })
+                              // No front app, or one without a bundle id: unknown, not "not loginwindow".
+                              loginWindowFront: front?.bundleIdentifier.map { $0 == "com.apple.loginwindow" })
     }
 
     /// The process holding secure input, from the session dictionary. Not a documented key:

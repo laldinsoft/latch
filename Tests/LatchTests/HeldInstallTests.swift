@@ -20,6 +20,7 @@ final class HeldInstallTests: XCTestCase {
 
         /// A new updater on the same defaults (also the updater after a restart).
         func restarted() -> Updater {
+            p.lockCount = { [unowned self] in c.locks }
             let u = Updater(backend: self, prompts: p, current: AppVersion("0.3.0"), defaults: UserDefaults(suiteName: suite)!,
                             autoCheck: { true }, autoInstall: { [unowned self] in auto },
                             canAct: { [unowned self] in c.canAct }, isQuiet: { [unowned self] in c.isQuiet },

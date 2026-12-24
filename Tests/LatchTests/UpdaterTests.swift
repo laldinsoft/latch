@@ -96,15 +96,19 @@ final class FakePrompts: UpdatePrompts {
     var informed: [String] = []
     var offers = 0
     private(set) var offerHold: CheckedContinuation<OfferAnswer, Never>?
+    /// The lock count, read at the click, as `AlertPrompts` does.
+    var lockCount: () -> Int = { 0 }
 
     func inform(_ title: String, _ text: String) { informed.append(title) }
     func offer(_ release: ReleaseInfo, current: AppVersion?) async -> OfferAnswer {
         offers += 1
         if holdOffer { return await withCheckedContinuation { offerHold = $0 } }
-        return accepts ? .install : .later
+        return accepts ? .install(click: lockCount()) : .later
     }
     func dismissAll() { answer(.dismissed) }
     func answer(_ a: OfferAnswer) { let c = offerHold; offerHold = nil; c?.resume(returning: a) }
+    /// The Install button, clicked now.
+    func clickInstall() { answer(.install(click: lockCount())) }
 }
 
 /// The lock as the updater sees it, with the app's bookkeeping (AppDelegate's `askToLock` and
@@ -160,7 +164,8 @@ final class UpdaterTests: XCTestCase {
     override func tearDown() async throws { UserDefaults(suiteName: suite)!.removePersistentDomain(forName: suite) }
 
     private func makeUpdater() -> Updater {
-        Updater(backend: backend, prompts: prompts, current: AppVersion("0.3.0"), defaults: UserDefaults(suiteName: suite)!,
+        prompts.lockCount = { [unowned self] in self.latch.locks }
+        return Updater(backend: backend, prompts: prompts, current: AppVersion("0.3.0"), defaults: UserDefaults(suiteName: suite)!,
                 autoCheck: { true }, autoInstall: { [unowned self] in self.autoInstall },
                 canAct: { [unowned self] in self.latch.canAct }, isQuiet: { [unowned self] in self.latch.isQuiet },
                 lockCount: { [unowned self] in self.latch.locks })
@@ -823,11 +828,22 @@ final class AlertPromptsTests: XCTestCase {
         let answer = Task { await prompts.offer(release, current: AppVersion("0.3.0")) }
         await until { presented.count == 1 }
         XCTAssertFalse(presented[0].isVisible, "the test never shows it")
+        var count = 4
+        prompts.lockCount = { count }
         let install = try XCTUnwrap(button(Strings.installAndRelaunchButton, in: presented[0]))
         install.performClick(nil)
+        count = 5   // a lock asked for after the click, before the answer is acted on
         let got = await answer.value
-        XCTAssertEqual(got, .install)
+        XCTAssertEqual(got, .install(click: 4), "the count at the click")
         XCTAssertTrue(prompts.windows.isEmpty)
+    }
+
+    func testReleaseNotesIsItsOwnAnswer() async throws {
+        let answer = Task { await prompts.offer(release, current: AppVersion("0.3.0")) }
+        await until { presented.count == 1 }
+        try XCTUnwrap(button(Strings.releaseNotes, in: presented[0])).performClick(nil)
+        let got = await answer.value
+        XCTAssertEqual(got, .releaseNotes, "the window opens nothing itself")
     }
 
     func testNotNowAnswersLater() async throws {

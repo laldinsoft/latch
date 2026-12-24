@@ -27,10 +27,13 @@ protocol UpdateBackend: AnyObject {
 
 /// How an offer window was answered.
 enum OfferAnswer: Equatable, Sendable {
-    /// Install and Relaunch.
-    case install
-    /// Not Now, or Release Notes: the user's own choice not to install now.
+    /// Install and Relaunch, with the lock count read in the button's own callback (QA, round 4): a
+    /// lock asked for before the answer is acted on then counts as after the click.
+    case install(click: Int)
+    /// Not Now: the user's own choice not to install now.
     case later
+    /// Release Notes: like Not Now, and the page opens if Latch may still show a window.
+    case releaseNotes
     /// Closed because a lock started: no answer at all.
     case dismissed
 }
@@ -142,6 +145,8 @@ final class Updater {
     var lockCount: () -> Int
     /// The wall clock, for the daily check and Not Now; tests move it.
     var now: () -> Date = Date.init
+    /// Opens a release's page; tests record it instead.
+    var openPage: (URL) -> Void = { NSWorkspace.shared.open($0) }
     private var timer: Timer?
 
     init(backend: UpdateBackend, prompts: UpdatePrompts, current: AppVersion?, defaults: UserDefaults = .standard,
@@ -243,8 +248,14 @@ final class Updater {
     private func offer(_ release: ReleaseInfo) async -> OfferAnswer {
         guard canAct(), !busy else { return .dismissed }
         busy = true
-        let answer = await prompts.offer(release, current: current)
+        var answer = await prompts.offer(release, current: current)
         busy = false
+        if answer == .releaseNotes {
+            // The gate again: a lock may have been asked for since the click (QA, round 4). Built from
+            // the repository and the validated tag; never a URL from the feed.
+            if canAct() { openPage(release.page) }
+            answer = .later
+        }
         if answer == .later {
             approval = nil
             declines[release.version.description] = now()
@@ -290,7 +301,7 @@ final class Updater {
             if s.version == release.version {
                 pending = release
                 state = .ready(s.version)
-                if userInitiated, await offer(release) == .install { await commitIfAllowed(click: lockCount()) }
+                if userInitiated, case .install(let click) = await offer(release) { await commitIfAllowed(click: click) }
                 return
             }
             // Superseded or withdrawn: the waiting copy is ours to remove, and any go-ahead was for it.
@@ -301,7 +312,7 @@ final class Updater {
             pending = release
             state = .available(release.version)
             if userInitiated {
-                if await offer(release) == .install { await install(release, click: lockCount()) }
+                if case .install(let click) = await offer(release) { await install(release, click: click) }
             } else if autoInstall() {
                 // Download and verify now; the swap waits for its moment.
                 await install(release, click: nil)
@@ -331,8 +342,8 @@ final class Updater {
         var click = clickedAt ?? lockCount()
         if let shown, shown != offered {
             guard let release = pending, release.version == offered,
-                  await offer(release) == .install else { return }
-            click = lockCount()  // the click in the window
+                  case .install(let inWindow) = await offer(release) else { return }
+            click = inWindow
         }
         if staged != nil { await commitIfAllowed(click: click); return }
         guard let pending else { return }
@@ -556,21 +567,25 @@ final class AlertPrompts: NSObject, UpdatePrompts {
         show(title, text, buttons: [Strings.ok]) { _ in }
     }
 
-    /// Install and Relaunch answers `.install`; Not Now and Release Notes answer `.later`.
+    /// The updater's lock count, read in the button's own callback.
+    var lockCount: () -> Int = { 0 }
+
+    /// Install and Relaunch answers `.install`, Not Now `.later`, Release Notes `.releaseNotes` (the
+    /// updater opens the page, if it may).
     func offer(_ release: ReleaseInfo, current: AppVersion?) async -> OfferAnswer {
-        let answer: Int = await withCheckedContinuation { done in
+        let answer: OfferAnswer = await withCheckedContinuation { done in
             show(Strings.updateAvailableTitle(release.version.description), Strings.updateAvailable(current?.description),
-                 buttons: [Strings.installAndRelaunchButton, Strings.notNow, Strings.releaseNotes]) { done.resume(returning: $0) }
+                 buttons: [Strings.installAndRelaunchButton, Strings.notNow, Strings.releaseNotes]) { [unowned self] tag in
+                // Runs inside the click itself, before anything else can happen.
+                switch tag {
+                case 0: done.resume(returning: .install(click: self.lockCount()))
+                case 2: done.resume(returning: .releaseNotes)
+                case Self.dismissedAnswer: done.resume(returning: .dismissed)
+                default: done.resume(returning: .later)
+                }
+            }
         }
-        switch answer {
-        case 0: return .install
-        case 2:
-            // Built from the repository and the validated tag; never a URL from the feed.
-            NSWorkspace.shared.open(release.page)
-            return .later
-        case Self.dismissedAnswer: return .dismissed
-        default: return .later
-        }
+        return answer
     }
 
     private static let dismissedAnswer = -1

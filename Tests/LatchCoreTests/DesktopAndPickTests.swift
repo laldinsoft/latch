@@ -46,14 +46,13 @@ final class DesktopAndPickTests: XCTestCase {
         guard case .unknown = t.read(desk, at: 6) else { return XCTFail("\(t.state)") }
     }
 
-    /// The better sign the brief asked for: `loginwindow` in front means the lock screen; seen to
-    /// leave the front, the desktop is back, with or without the "unlocked" notice.
+    /// `loginwindow` in front means the lock screen; when it was the only sign, seeing it leave the
+    /// front means the desktop is back without the "unlocked" notice.
     func testLoginWindowLeavingTheFrontMeansTheDesktopIsBack() {
         var t = DesktopTracker()
-        t.screenLockedNotice(at: 0)
         XCTAssertEqual(t.read(loginFront, at: 1), .screenLocked)
         XCTAssertEqual(t.read(loginFront, at: 300), .screenLocked, "as long as it's in front")
-        XCTAssertEqual(t.read(desk, at: 301), .active, "the unlocked notice was missed; loginwindow left")
+        XCTAssertEqual(t.read(desk, at: 301), .active, "loginwindow, the only sign, left")
         XCTAssertFalse(t.inSpell)
     }
 
@@ -81,15 +80,47 @@ final class DesktopAndPickTests: XCTestCase {
         XCTAssertEqual(t.read(desk, at: 40), .active, "loginwindow seen to leave: back")
     }
 
-    /// QA round 3, `testBothSignsTogether`: the key and `loginwindow` both seen. Was: `loginwindow`
-    /// forgotten, so after the lock screen Latch couldn't tell and paused. Now both are kept, and
-    /// `loginwindow` leaving the front ends the spell at once.
-    func testBothSignsAreKept() {
+    /// QA round 4, `testLoginWindowAndKey`: the key and `loginwindow` both seen, then the key gone and
+    /// another app in front. Was (round 3): blocking resumed. Now `loginwindow` leaving counts only when
+    /// it was the only sign; the key needs the unlocked notice, a session return or Block Again.
+    func testWithTheKeySeenLoginWindowLeavingIsntEnough() {
         var t = DesktopTracker()
         let both = DesktopReading(onConsole: true, screenLockKey: true, loginWindowFront: true)
         for s in 0..<10 { XCTAssertEqual(t.read(both, at: TimeInterval(s)), .screenLocked) }
-        XCTAssertTrue(t.loginWindowSeen)
-        XCTAssertEqual(t.read(desk, at: 11), .active)
+        XCTAssertTrue(t.loginWindowSeen && t.otherSignSeen)
+        for s in stride(from: 11.0, through: 41, by: 1) {
+            guard case .unknown = t.read(desk, at: s) else { return XCTFail("\(s) s: \(t.state)") }
+        }
+        t.screenUnlockedNotice()
+        XCTAssertEqual(t.read(desk, at: 42), .active)
+    }
+
+    /// QA round 4, `testKeyWithUnreadableConsole`: the key seen while the session can't be read. Was:
+    /// lost, so blocking resumed. Now it is recorded first.
+    func testTheKeyIsRecordedEvenWhenTheSessionIsUnreadable() {
+        var t = DesktopTracker()
+        guard case .unknown = t.read(DesktopReading(onConsole: nil, screenLockKey: true, loginWindowFront: nil), at: 0) else {
+            return XCTFail()
+        }
+        XCTAssertTrue(t.inSpell && t.otherSignSeen)
+        let noFront = DesktopReading(onConsole: true, loginWindowFront: nil)
+        for s in stride(from: 6.0, through: 36, by: 1) {
+            guard case .unknown = t.read(noFront, at: s) else { return XCTFail("\(s) s: \(t.state)") }
+        }
+        t.confirmDesktop()   // Block Again
+        XCTAssertEqual(t.read(desk, at: 37), .active)
+    }
+
+    /// QA round 4, `testNewLockedNoticeWhileLoginWindowLeaves`: a fresh "locked" notice as
+    /// `loginwindow` leaves the front. Was: blocking on the lock screen. Now the notice holds the pause.
+    func testALockedNoticeMakesLoginWindowLeavingNotEnough() {
+        var t = DesktopTracker()
+        XCTAssertEqual(t.read(loginFront, at: 0), .screenLocked)
+        t.screenLockedNotice(at: 1)
+        XCTAssertEqual(t.read(desk, at: 2), .screenLocked)
+        guard case .unknown = t.read(desk, at: 30) else { return XCTFail("\(t.state)") }
+        t.sessionNotice(active: true, at: 31)
+        XCTAssertEqual(t.read(desk, at: 32), .active)
     }
 
     func testNotificationsEndASpell() {

@@ -218,7 +218,7 @@ final class QATests: XCTestCase {
         let r = Rig()
         r.engage(prompt: true)
         r.system.secure = .on(owner: "other", isPrompt: false)
-        r.advance(1); r.lock.watchdogTick()
+        for _ in 0..<2 { r.advance(0.2); r.lock.routingTick() }   // the lookup, and one more
         XCTAssertEqual(r.notice.warning, Strings.typingLeaksNotice("other"))
         XCTAssertEqual(MenuBarController.statusLine(r.lock.protection), Strings.typingLeaksLine("other"))
         let shown = r.notice.shown.count
@@ -228,19 +228,24 @@ final class QATests: XCTestCase {
         XCTAssertTrue(r.input.clickUnlocks)
     }
 
-    /// The exception is only for Latch's own prompt, found on screen, showing now (QA L4, round 3).
+    /// The exception is only for Latch's own prompt, matched at the current lookup (QA L4, rounds 3
+    /// and 4). The 27.2 trial: the window found first, secure input on seconds later, same process.
     func testThePromptsOwnSecureInputIsntALeak() {
         let r = Rig()
         r.engage(prompt: true)
         r.locator.current = PromptRouting(window: CGRect(x: 898, y: 298, width: 260, height: 317), pid: 7, windowNumber: 81)
         r.lock.routingTick()
+        r.advance(10)
         r.system.secure = .on(owner: "coreautha", isPrompt: true, pid: 7)
-        r.advance(1); r.lock.watchdogTick()
+        for _ in 0..<10 { r.advance(0.2); r.lock.routingTick() }
+        r.lock.watchdogTick()
         XCTAssertEqual(r.lock.protection, .on)
-        XCTAssertNil(r.notice.warning)
+        XCTAssertNil(r.notice.warning, "never a flash on an ordinary prompt")
         // Another authentication process holding it during our prompt isn't ours.
         r.system.secure = .on(owner: "SecurityAgent", isPrompt: true, pid: 8)
-        r.advance(1); r.lock.watchdogTick()
+        r.advance(0.2); r.lock.routingTick()
+        XCTAssertEqual(r.lock.protection, .on, "one more lookup first")
+        r.advance(0.2); r.lock.routingTick()
         XCTAssertEqual(r.lock.protection, .typingLeaks(owner: "SecurityAgent"))
     }
 

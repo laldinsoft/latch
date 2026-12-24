@@ -485,8 +485,18 @@ final class LockControllerTests: XCTestCase {
         XCTAssertEqual(r.lock.protection, .paused(.screenLocked))
         r.system.desktop.loginWindowFront = false
         r.lock.watchdogTick()
-        XCTAssertEqual(r.input.mode, .blockAll, "loginwindow left the front: the desktop is back")
+        XCTAssertEqual(r.input.mode, .passAll, "a locked notice was seen: loginwindow leaving isn't enough")
+        r.lock.screen(locked: false)
+        XCTAssertEqual(r.input.mode, .blockAll, "the unlocked notice: the desktop is back")
         XCTAssertEqual(r.lock.phase, .locked)
+
+        // `loginwindow` as the only sign: its leaving is enough.
+        r.system.desktop.loginWindowFront = true
+        r.lock.watchdogTick()
+        XCTAssertEqual(r.input.mode, .passAll)
+        r.system.desktop.loginWindowFront = false
+        r.lock.watchdogTick()
+        XCTAssertEqual(r.input.mode, .blockAll)
     }
 
     // MARK: Things breaking

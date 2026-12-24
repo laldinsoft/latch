@@ -32,15 +32,19 @@ public struct DesktopReading: Equatable, Sendable {
 /// Follows the desktop through lock-screen and user-switch spells (QA L1, round 2).
 ///
 /// A spell starts on any sign of the lock screen or of another session. It ends only on positive
-/// evidence that this desktop is back: an "unlocked" or "session active" notification, `loginwindow`
-/// leaving the front after it was seen there, or the person confirming from Latch's menu. Without
-/// that, after a short grace the state is `unknown`: Latch doesn't block, and says so on screen.
+/// evidence that this desktop is back: an "unlocked" or "session active" notification, or the person
+/// choosing Block Again from Latch's menu. `loginwindow` leaving the front counts too, but only when it
+/// was the only sign seen (QA L1, round 4). Without that, after a short grace the state is `unknown`:
+/// Latch doesn't block, and says so on screen.
 public struct DesktopTracker: Equatable, Sendable {
     public private(set) var state: DesktopState = .active
     /// When the current lock-screen or user-switch spell started; nil when there is none.
     public private(set) var spellSince: TimeInterval?
-    /// `loginwindow` was seen in front during this spell, so seeing it leave means the desktop is back.
+    /// `loginwindow` was seen in front during this spell.
     public private(set) var loginWindowSeen = false
+    /// A sign other than `loginwindow` was seen during this spell: the lock-screen key, a "locked"
+    /// notice, or another session. Then only a notification or Block Again ends it.
+    public private(set) var otherSignSeen = false
     private var resignedAt: TimeInterval?
 
     /// How long a fresh sign of the lock screen counts as "locked" before it becomes "can't tell".
@@ -50,7 +54,10 @@ public struct DesktopTracker: Equatable, Sendable {
 
     public var inSpell: Bool { spellSince != nil }
 
-    public mutating func screenLockedNotice(at now: TimeInterval) { startSpell(now) }
+    public mutating func screenLockedNotice(at now: TimeInterval) {
+        startSpell(now)
+        otherSignSeen = true
+    }
 
     public mutating func screenUnlockedNotice() { endSpell() }
 
@@ -62,6 +69,7 @@ public struct DesktopTracker: Equatable, Sendable {
         } else {
             resignedAt = now
             startSpell(now)
+            otherSignSeen = true
         }
     }
 
@@ -79,21 +87,18 @@ public struct DesktopTracker: Equatable, Sendable {
     }
 
     private mutating func evaluate(_ r: DesktopReading, _ now: TimeInterval) -> DesktopState {
-        // `loginwindow` in front is recorded before anything else can return, so it is never lost when
-        // another sign is unreadable or also present (QA L1, round 3): seeing it leave later is then
-        // the evidence that the desktop is back.
-        if r.loginWindowFront == true {
-            startSpell(now)
-            loginWindowSeen = true
-        }
+        // Every sign is recorded before anything else can return, so none is lost when another reading
+        // is unreadable (QA L1, rounds 3 and 4).
+        if r.screenLockKey { startSpell(now); otherSignSeen = true }
+        if r.loginWindowFront == true { startSpell(now); loginWindowSeen = true }
         guard let onConsole = r.onConsole else { return .unknown("macOS didn't say whether this session has the screen") }
-        if !onConsole { startSpell(now); return .away }
+        if !onConsole { startSpell(now); otherSignSeen = true; return .away }
         if let at = resignedAt, now - at < Self.grace { return .away }
-        if r.screenLockKey { startSpell(now); return .screenLocked }
-        if r.loginWindowFront == true { return .screenLocked }
+        if r.screenLockKey || r.loginWindowFront == true { return .screenLocked }
         guard let since = spellSince else { return .active }
-        // In a spell: only positive evidence ends it. An unknown front app is not evidence.
-        if loginWindowSeen, r.loginWindowFront == false {
+        // In a spell: only positive evidence ends it. An unknown front app is not evidence, and
+        // `loginwindow` leaving is evidence only when it was the only sign.
+        if loginWindowSeen, !otherSignSeen, r.loginWindowFront == false {
             endSpell()
             return .active
         }
@@ -101,11 +106,12 @@ public struct DesktopTracker: Equatable, Sendable {
     }
 
     private mutating func startSpell(_ now: TimeInterval) {
-        if spellSince == nil { spellSince = now; loginWindowSeen = false }
+        if spellSince == nil { spellSince = now; loginWindowSeen = false; otherSignSeen = false }
     }
 
     private mutating func endSpell() {
         spellSince = nil
         loginWindowSeen = false
+        otherSignSeen = false
     }
 }
