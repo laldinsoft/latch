@@ -1,0 +1,34 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test-and-build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v7
+      - name: Check shell syntax
+        # One file per call: `bash -n a.sh b.sh` checks only a.sh.
+        run: for f in scripts/*.sh icon/*.sh; do bash -n "$f" || exit 1; done
+      - name: Unit tests (no event tap, no prompt)
+        run: swift test
+      - name: Build universal app
+        run: ./scripts/build.sh
+      - name: The release build has no --lock-for
+        run: |
+          if grep -q -a -- "--lock-for" dist/Latch.app/Contents/MacOS/Latch; then
+            echo "--lock-for found in the release binary" >&2; exit 1
+          fi
+      - name: Probe (reads only; never locks, taps or prompts)
+        run: dist/Latch.app/Contents/MacOS/Latch --probe
+      - name: Build the debug app
+        run: LATCH_CONFIG=debug LATCH_ARCHS=host LATCH_DIST=dist/debug ./scripts/build.sh
+      - name: Redraw the icon
+        run: swift icon/make-icon.swift icon.png
+      - uses: actions/upload-artifact@v7
+        with:
+          name: icon
+          path: icon.png
