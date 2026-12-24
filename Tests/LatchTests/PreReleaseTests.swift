@@ -11,10 +11,11 @@ final class PreReleaseTests: XCTestCase {
         for _ in 0..<n { r.advance(1); r.lock.watchdogTick() }
     }
 
-    /// The key and `loginwindow` seen, the "unlocked" notice missed, while unlocked. Was: every lock
-    /// refused at 6, 60 and 120 s, with no Block Again outside a lock. Now the request is the
-    /// confirmation, and it locks.
-    func testALockRequestConfirmsTheDesktopAfterAMissedUnlockedNotice() {
+    /// The key and `loginwindow` seen, the "unlocked" notice missed, while unlocked. A lock request is
+    /// no proof the desktop is back (0.1.0, round 3): refused at 6, 60 and 120 s, with the alert that
+    /// says how to clear it; then locking and unlocking with macOS (its "unlocked" notice) clears it,
+    /// and Lock works.
+    func testAfterAMissedUnlockedNoticeLockIsRefusedUntilMacOSUnlocks() {
         for wait in [6, 60, 120] {
             let r = Rig()
             r.lock.screen(locked: true)
@@ -25,15 +26,21 @@ final class PreReleaseTests: XCTestCase {
             r.lock.refreshDesktop()
             guard case .unknown = r.lock.desktop else { return XCTFail("\(wait) s: \(r.lock.desktop)") }
             r.lock.lock()
-            XCTAssertTrue(r.refused.isEmpty, "\(wait) s")
-            XCTAssertEqual(r.lock.phase, .locked)
+            XCTAssertEqual(r.input.starts, 0, "\(wait) s")
+            guard case .desktopUnknown? = r.refused.last?.last else { return XCTFail("\(wait) s: \(r.refused)") }
+            XCTAssertTrue(Strings.refusedDesktopUnknown.contains("Control–Command–Q"))
+            // What the alert says: lock with macOS (Control–Command–Q), unlock it, try again.
+            r.lock.screen(locked: true)
+            r.lock.screen(locked: false)
+            r.lock.lock()
+            XCTAssertEqual(r.lock.phase, .locked, "\(wait) s")
             XCTAssertEqual(r.lock.protection, .on)
             XCTAssertEqual(r.input.mode, .blockAll)
         }
     }
 
-    /// The live checks stay: with the lock screen showing now, or the session unreadable, a request is
-    /// still refused, and ends nothing it shouldn't.
+    /// The live checks: with the lock screen showing now, or the session unreadable, a request is
+    /// refused, and ends nothing it shouldn't.
     func testALockRequestNeverConfirmsALiveLockScreen() {
         let live: [DesktopReading] = [
             DesktopReading(onConsole: true, screenLockKey: true, loginWindowFront: false),
@@ -48,7 +55,10 @@ final class PreReleaseTests: XCTestCase {
             r.advance(60)
             r.lock.lock()
             XCTAssertEqual(r.refused.count, 1, "\(reading)")
-            guard case .desktopNotConfirmed = r.refused.first?.first else { return XCTFail("\(String(describing: r.refused.first))") }
+            switch r.refused.first?.first {
+            case .desktopNotConfirmed?, .desktopUnknown?: break
+            default: XCTFail("\(String(describing: r.refused.first))")
+            }
             XCTAssertFalse(r.lock.isEngaged)
             XCTAssertEqual(r.input.starts, 0)
         }

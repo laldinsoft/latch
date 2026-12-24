@@ -78,6 +78,10 @@ public enum Strings {
     public static func refusedDesktop(_ why: String) -> String {
         "Latch locks only your own desktop, and it can't confirm that yours is the one on screen: \(why). Try again in a moment."
     }
+    /// A lock-screen spell that never ended (a missed "unlocked" notice): what clears it. New for 0.1.0,
+    /// round 3; for the writer to check.
+    public static let refusedDesktopUnknown =
+        "Latch locks only your own desktop, and it can't tell whether yours is back on screen. To clear this, lock the Mac with macOS (Control–Command–Q), unlock it, and lock Latch again."
     public static func refusedSecureInput(_ owner: String?) -> String {
         let who = owner.map { "\($0) has" } ?? "Another app has"
         return "\(who) secure input on (a focused password field, or a setting such as Terminal's Secure Keyboard Entry). macOS hides those keystrokes from Latch, so they would get through. Click out of the password field or turn the setting off, then lock again."

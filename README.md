@@ -76,8 +76,8 @@ only a yes unlocks.
 - **Typing the password:** keys reach the prompt only through its password field. If what you type
   doesn't show, click the field. Type only into the prompt's own field, and stop if Latch says typing
   isn't blocked.
-- **Cancel, or no answer for a minute:** the prompt closes, without a message, and the Mac stays
-  locked. Press Esc to try again.
+- **Cancel, or no answer for a minute:** the prompt closes and the Mac stays locked; after Cancel,
+  "Locked · press Esc" shows, and after a minute with no answer, nothing does. Press Esc to try again.
 - **If the prompt fails to appear:** Latch stays locked, and Esc tries again. If macOS reports an
   error, Latch says so; if no prompt ever shows, the attempt ends after a minute without one.
 
@@ -153,9 +153,8 @@ clicks there. While either is on screen, Latch lets everything through and its m
 blocks again when macOS says the screen unlocked or your session is back, or when you choose
 **Block Again** from its menu. If it can't tell (for example, macOS said the screen locked but
 never said it unlocked), it keeps not blocking, says so on screen, and offers **Block Again**. If
-that happens while Latch isn't locked, asking for a lock tells Latch your desktop is back, but
-only if there has been no sign of a lock screen for a few seconds and the desktop reads clearly;
-otherwise Latch doesn't lock, and you can try again in a moment.
+that happens while Latch isn't locked, Latch won't lock and its alert says what to do: lock the Mac
+with macOS (Control–Command–Q), unlock it, and lock Latch again.
 
 **Secure input.** macOS hides the keystrokes of a focused password field, or of Terminal with
 Secure Keyboard Entry on, from every app, Latch included.

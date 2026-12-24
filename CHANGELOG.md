@@ -15,10 +15,11 @@ First release.
   sees the macOS lock screen or another user (it looks once a second), and says so. If a password field in
   another app lets typing through, which also keeps Esc from Latch, it says that too.
 - **Won't lock** without Accessibility access, when macOS says it can't ask for Touch ID, Apple Watch or your
-  password, or while another app has secure input on. macOS should then show its prompt, but Latch can't
-  promise it.
-- **Updates itself** from this repository's releases. It may download an update while locked, but installs it
-  only after it has been unlocked for a minute.
+  password, while another app has secure input on, or while it can't tell that your desktop is back from the
+  macOS lock screen (its alert says how to clear that). Once locked, macOS should show its prompt, but Latch
+  can't promise it.
+- **Updates itself** from this repository's releases. It may download an update while locked; an automatic
+  install waits until Latch has been unlocked for a minute, and one you click can go in sooner.
 
 Latch doesn't replace the macOS lock screen: anyone at the Mac can read the screen, and software can still use
 it. The README lists what it does and doesn't do.

@@ -229,6 +229,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             alert.informativeText = Strings.refusedSecureInput(owner)
         case .desktopNotConfirmed(let why):
             alert.informativeText = Strings.refusedDesktop(why)
+        case .desktopUnknown:
+            alert.informativeText = Strings.refusedDesktopUnknown
         }
         NSLog("Latch: lock refused: %@", String(describing: blockers))
         NSApp.activate()

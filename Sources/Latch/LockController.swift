@@ -197,6 +197,8 @@ final class LockController {
         case .active: break
         case .screenLocked: blockers.append(.desktopNotConfirmed("the Mac's lock screen is up"))
         case .away: blockers.append(.desktopNotConfirmed("another user has the screen"))
+        // A spell that never ended (a missed "unlocked" notice): the alert says how to clear it.
+        case .unknown(let why) where tracker.inSpell: blockers.append(.desktopUnknown(why))
         case .unknown(let why): blockers.append(.desktopNotConfirmed(why))
         }
         return blockers
@@ -218,9 +220,6 @@ final class LockController {
             }
             return
         }
-        // Only read here, so any sign in this reading is recorded; nothing is confirmed until the
-        // request is acted on (QA, 0.1.0).
-        refreshDesktop()
         if env.isBusy() {
             guard pendingLock == nil else { return }
             NSLog("Latch: lock requested inside an alert or menu; waiting until it closes")
@@ -229,22 +228,7 @@ final class LockController {
             return
         }
         pendingLock = nil
-        confirmDesktopByRequest()
         perform(machine.handle(.lockRequested(blockers: preflight())))
-    }
-
-    /// A lock-screen spell that lingers because the "unlocked" notice was missed, while not locked: the
-    /// request stands for the desktop, as Block Again does while locked (QA round 5), but only with no
-    /// sign of a lock screen or a session change in the last 5 s and a clear reading now (QA, 0.1.0).
-    /// Otherwise the request is refused as before. Refusing once too often is fine; blocking a login
-    /// screen is not.
-    private func confirmDesktopByRequest() {
-        refreshDesktop()
-        guard tracker.inSpell else { return }
-        if tracker.confirmByRequest(system.reading(), at: env.monotonic()) {
-            NSLog("Latch: a lock asked for with a clear desktop ends a lingering lock-screen spell")
-            refreshDesktop()
-        }
     }
 
     private func retryPendingLock() {
@@ -261,8 +245,6 @@ final class LockController {
             return
         }
         pendingLock = nil
-        // Checked the same way as a direct request, now, when it is acted on.
-        confirmDesktopByRequest()
         perform(machine.handle(.lockRequested(blockers: preflight())))
     }
 

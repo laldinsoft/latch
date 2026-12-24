@@ -5,16 +5,25 @@ import LatchCore
 import XCTest
 @testable import Latch
 
-/// QA's 0.1.0 review (`2026-12-24-qa-latch-0.1.0`): the three login simulations, the ordinary case, and the
-/// two small fixes, asserting the fixed behaviour. All stand-ins.
+/// A desktop reading per call, in order; the last one repeats.
+@MainActor
+private final class ReadSequence: SystemStateReading {
+    let hasAccessibility = true
+    var samples: [DesktopReading] = []
+    func secureInput() -> SecureInputState { .off }
+    func reading() -> DesktopReading { samples.count > 1 ? samples.removeFirst() : samples.first ?? DesktopReading(onConsole: nil) }
+}
+
+/// QA's 0.1.0 reviews (`2026-12-24-qa-latch-0.1.0`, `…-r2`): every login simulation is a refusal, since a
+/// lock request is no proof that the desktop is back (0.1.0, round 3); then the two small fixes.
 @MainActor
 final class ReleaseRoundTwoTests: XCTestCase {
     private let ambiguous = DesktopReading(onConsole: true, screenLockKey: false, loginWindowFront: nil)
     private let clear = DesktopReading(onConsole: true, screenLockKey: false, loginWindowFront: false)
 
     /// QA's first two: a "locked" (or session resigned) notice; 100 ms later Lock inside a menu with the
-    /// session unreadable; the menu closes 100 ms later with console true, no key, unknown front app. Was:
-    /// blocking and "Locked". Now refused: the request waited, and the sign is 0.2 s old.
+    /// session unreadable; the menu closes 100 ms later with console true, no key, unknown front app.
+    /// Refused.
     func testALockAskedForInAMenuJustAfterALockScreenSignIsRefused() {
         for resign in [false, true] {
             let r = Rig()
@@ -34,9 +43,8 @@ final class ReleaseRoundTwoTests: XCTestCase {
     }
 
     /// QA's third: no unlock notice for 60 s, then a fresh "locked" notice, then Lock 100 ms later with
-    /// the same ambiguous reading. Was: the grace dated from the first notice, and it locked. Now the new
-    /// notice restarts it: refused.
-    func testAFreshLockedNoticeRestartsTheGrace() {
+    /// the same ambiguous reading. Refused.
+    func testAFreshLockedNoticeAfterAMissedOneIsRefused() {
         let r = Rig()
         r.lock.screen(locked: true)
         r.advance(60)
@@ -45,13 +53,13 @@ final class ReleaseRoundTwoTests: XCTestCase {
         r.system.desktop = ambiguous
         r.lock.lock()
         XCTAssertEqual(r.input.starts, 0)
-        XCTAssertEqual(r.lock.desktop, .screenLocked, "a fresh sign: the lock screen, not 'can't tell'")
-        guard case .desktopNotConfirmed = r.refused.first?.first else { return XCTFail("\(r.refused)") }
+        XCTAssertFalse(r.refused.isEmpty)
     }
 
-    /// The ordinary case: the "unlocked" notice was missed a minute ago, the desktop reads clearly now,
-    /// and Lock works.
-    func testAMissedNoticeAMinuteAgoAndAClearDesktopLocks() {
+    /// The ordinary case: the "unlocked" notice was missed a minute ago and the desktop reads clearly
+    /// now. Refused, directly or from a menu, with the alert that says what to do; after locking and
+    /// unlocking with macOS, Lock works.
+    func testAMissedNoticeAMinuteAgoIsRefusedUntilMacOSUnlocks() {
         for busy in [false, true] {
             let r = Rig()
             r.lock.screen(locked: true)
@@ -60,44 +68,73 @@ final class ReleaseRoundTwoTests: XCTestCase {
             r.busy = busy
             r.lock.lock(requestedAt: r.monotonic)
             if busy { r.busy = false; r.runIdle() }
-            XCTAssertTrue(r.refused.isEmpty, "busy \(busy)")
-            XCTAssertEqual(r.lock.phase, .locked)
+            XCTAssertEqual(r.refused, [[.desktopUnknown("Latch can't tell whether your desktop is back")]], "busy \(busy)")
+            XCTAssertEqual(r.input.starts, 0)
+            r.lock.screen(locked: true)    // Control–Command–Q
+            r.lock.screen(locked: false)   // unlocked with macOS
+            r.lock.lock()
+            XCTAssertEqual(r.lock.phase, .locked, "busy \(busy)")
             XCTAssertEqual(r.lock.protection, .on)
         }
     }
 
-    /// Both conditions, one at a time: any sign in the last 5 s, or anything unclear now, refuses.
-    func testTheRequestStandsForTheDesktopOnlyWhenBothHold() {
-        let unclear: [DesktopReading] = [ambiguous, DesktopReading(onConsole: nil),
-                                         DesktopReading(onConsole: false),
-                                         DesktopReading(onConsole: true, screenLockKey: true, loginWindowFront: false),
-                                         DesktopReading(onConsole: true, screenLockKey: false, loginWindowFront: true)]
-        for reading in unclear {
-            let r = Rig()
-            r.lock.screen(locked: true)
-            r.advance(60)
-            r.system.desktop = reading
-            r.lock.lock()
-            XCTAssertEqual(r.input.starts, 0, "\(reading)")
+    /// Every reading, clear or not, and every sign meanwhile: refused. A session return clears it.
+    func testNoReadingMakesARequestProof() {
+        let readings: [DesktopReading] = [clear, ambiguous, DesktopReading(onConsole: nil), DesktopReading(onConsole: false),
+                                          DesktopReading(onConsole: true, screenLockKey: true, loginWindowFront: false),
+                                          DesktopReading(onConsole: true, screenLockKey: false, loginWindowFront: true)]
+        for reading in readings {
+            for wait in [6.0, 60, 600] {
+                let r = Rig()
+                r.lock.screen(locked: true)
+                r.advance(wait)
+                r.system.desktop = reading
+                r.lock.lock()
+                XCTAssertEqual(r.input.starts, 0, "\(reading) after \(wait) s")
+            }
         }
-        // A sign while the request waits for the menu restarts the time.
         let r = Rig()
-        r.lock.screen(locked: true)
+        r.lock.session(active: false)
         r.advance(60)
         r.system.desktop = clear
-        r.busy = true
-        r.lock.lock(requestedAt: r.monotonic)
-        r.lock.session(active: false)
-        r.lock.session(active: true)     // a return, but a session change just now
-        r.lock.screen(locked: true)
-        r.advance(1)
-        r.busy = false
-        r.runIdle()
-        XCTAssertEqual(r.input.starts, 0)
-        // Five seconds on, with a clear reading, a fresh request locks.
-        r.advance(5)
         r.lock.lock()
-        XCTAssertEqual(r.lock.phase, .locked)
+        XCTAssertEqual(r.input.starts, 0)
+        r.lock.session(active: true)
+        r.advance(6)
+        r.lock.lock()
+        XCTAssertEqual(r.lock.phase, .locked, "a confirmed session return")
+    }
+
+    /// QA round 2's `ChangingReads`: the lock key with a missed unlock, 60 s, then readings that change
+    /// during the request (clear then unreadable then unknown; the key only on one read, then clear a
+    /// second later; the key on the last read; unknown throughout), direct and from a menu. Every one
+    /// refused, the retry a second later too.
+    func testReadingsThatChangeDuringARequestAreRefused() {
+        let unreadable = DesktopReading(onConsole: nil, loginWindowFront: nil)
+        let key = DesktopReading(onConsole: true, screenLockKey: true)
+        let cases: [(String, [DesktopReading], Bool)] = [
+            ("gap", [clear, clear, clear, unreadable, ambiguous], false),
+            ("key-retry", [clear, clear, key, clear], true),
+            ("live-key", [clear, clear, clear, clear, key], false),
+            ("unknown", [ambiguous, ambiguous, ambiguous, ambiguous], false),
+        ]
+        for (name, reads, retry) in cases {
+            for wait in [false, true] {
+                let r = Rig(), s = ReadSequence()
+                var e = Environment()
+                e.isBusy = { r.busy }; e.monotonic = { r.monotonic }; e.uptime = { r.uptime }
+                var work: (@MainActor () -> Void)?
+                e.whenIdle = { work = $0 }
+                let c = LockController(input: r.input, auth: r.auth, locator: r.locator, awake: r.awake, notice: r.notice, system: s,
+                                       scheduler: r.timers.scheduler, environment: e)
+                s.samples = [key]; c.screen(locked: true); r.advance(60)
+                s.samples = reads; r.busy = wait; c.lock()
+                if wait { r.advance(0.5); r.busy = false; work?(); work = nil }
+                if retry { r.advance(1); s.samples = [clear]; c.lock() }
+                XCTAssertEqual(r.input.starts, 0, "\(name) deferred \(wait)")
+                XCTAssertFalse(c.isEngaged)
+            }
+        }
     }
 
     // MARK: P3
